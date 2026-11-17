@@ -41,12 +41,19 @@ void main() {
       'CREATE TABLE settings(account TEXT,k TEXT,v TEXT,PRIMARY KEY(account,k))',
     );
     store = Store(db, session.account);
+    await Store.upgradeTopics(db);
   });
   tearDown(() async {
     await db.close();
   });
-  Message child(String version) =>
-      Message(id: 'a', role: 'child', text: '孩子回信', time: 1, version: version);
+  Message child(String version) => Message(
+    id: 'a',
+    role: 'child',
+    text: '孩子回信',
+    time: 1,
+    version: version,
+    contentVersion: version,
+  );
   test('Baseline is silent; changed child messages alert once', () async {
     expect(await store.ingest(child('v1'), baseline: true), false);
     expect(await store.ingest(child('v1'), baseline: false), false);

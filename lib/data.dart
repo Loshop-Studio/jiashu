@@ -125,8 +125,9 @@ class Vault {
 
 class Message {
   final String id, role, text, status, source, version;
-  final int time;
-  final bool unread;
+  final String kind, remoteId, topicId, contentVersion;
+  final int time, resourceCheckedAt;
+  final bool unread, deleted, edited;
   final List<String> images;
   Message({
     required this.id,
@@ -138,7 +139,33 @@ class Message {
     this.version = '',
     this.unread = false,
     this.images = const [],
+    this.kind = 'note',
+    this.remoteId = '',
+    this.topicId = '',
+    this.contentVersion = '',
+    this.resourceCheckedAt = 0,
+    this.deleted = false,
+    this.edited = false,
   });
+  bool get isTopic => kind == 'topic';
+  Message withStatus(String value) => Message(
+    id: id,
+    role: role,
+    text: text,
+    time: time,
+    status: value,
+    source: source,
+    version: version,
+    unread: unread,
+    images: images,
+    kind: kind,
+    remoteId: remoteId,
+    topicId: topicId,
+    contentVersion: contentVersion,
+    resourceCheckedAt: resourceCheckedAt,
+    deleted: deleted,
+    edited: edited,
+  );
   Map<String, Object?> row(String account) => {
     'account': account,
     'id': id,
@@ -150,6 +177,13 @@ class Message {
     'version': version,
     'unread': unread ? 1 : 0,
     'images': jsonEncode(images),
+    'kind': kind,
+    'remoteId': remoteId,
+    'topicId': topicId,
+    'contentVersion': contentVersion,
+    'resourceCheckedAt': resourceCheckedAt,
+    'deleted': deleted ? 1 : 0,
+    'edited': edited ? 1 : 0,
   };
   factory Message.fromRow(Map<String, Object?> r) => Message(
     id: r['id'] as String,
@@ -161,6 +195,13 @@ class Message {
     version: r['version'] as String,
     unread: r['unread'] == 1,
     images: List<String>.from(jsonDecode(r['images'] as String)),
+    kind: r['kind'] as String? ?? 'note',
+    remoteId: r['remoteId'] as String? ?? '',
+    topicId: r['topicId'] as String? ?? '',
+    contentVersion: r['contentVersion'] as String? ?? '',
+    resourceCheckedAt: r['resourceCheckedAt'] as int? ?? 0,
+    deleted: r['deleted'] == 1,
+    edited: r['edited'] == 1,
   );
 }
 
@@ -171,7 +212,7 @@ class Store {
   static Future<Store> open(String account) async {
     final db = await openDatabase(
       p.join(await getDatabasesPath(), 'jiashu.db'),
-      version: 1,
+      version: 2,
       onCreate: (db, v) async {
         await db.execute(
           'CREATE TABLE messages(account TEXT,id TEXT,role TEXT,body TEXT,time INTEGER,status TEXT,source TEXT,version TEXT,unread INTEGER,images TEXT,PRIMARY KEY(account,id))',
@@ -179,9 +220,30 @@ class Store {
         await db.execute(
           'CREATE TABLE settings(account TEXT,k TEXT,v TEXT,PRIMARY KEY(account,k))',
         );
+        await upgradeTopics(db);
+      },
+      onUpgrade: (db, old, version) async {
+        if (old < 2) await upgradeTopics(db);
       },
     );
     return Store(db, account);
+  }
+
+  static Future<void> upgradeTopics(DatabaseExecutor db) async {
+    for (final column in [
+      "kind TEXT NOT NULL DEFAULT 'note'",
+      "remoteId TEXT NOT NULL DEFAULT ''",
+      "topicId TEXT NOT NULL DEFAULT ''",
+      "contentVersion TEXT NOT NULL DEFAULT ''",
+      'resourceCheckedAt INTEGER NOT NULL DEFAULT 0',
+      'deleted INTEGER NOT NULL DEFAULT 0',
+      'edited INTEGER NOT NULL DEFAULT 0',
+    ]) {
+      await db.execute('ALTER TABLE messages ADD COLUMN $column');
+    }
+    await db.execute(
+      'CREATE INDEX messages_topic ON messages(account,topicId)',
+    );
   }
 
   Future<List<Message>> messages() async => (await db.query(
@@ -215,10 +277,19 @@ class Store {
           whereArgs: [account, m.id],
         );
         final old = rows.isEmpty ? null : Message.fromRow(rows.first);
-        final changed = old == null || old.version != m.version;
-        final notify = m.role == 'child' && !baseline && changed;
+        final changed =
+            old != null &&
+            old.contentVersion.isNotEmpty &&
+            m.contentVersion.isNotEmpty &&
+            old.contentVersion != m.contentVersion;
+        final notify =
+            m.role == 'child' &&
+            !baseline &&
+            !m.deleted &&
+            (old == null || changed);
         final row = m.row(account);
         row['unread'] = notify || old?.unread == true ? 1 : 0;
+        row['edited'] = changed || old?.edited == true ? 1 : 0;
         if (old != null) row['time'] = old.time;
         await tx.insert(
           'messages',
@@ -227,13 +298,32 @@ class Store {
         );
         return notify;
       });
-  Future<void> markRead() async {
+  Future<void> markRead({String? topicId, String? topicNodeId}) async {
     await db.update(
       'messages',
       {'unread': 0},
-      where: 'account=?',
-      whereArgs: [account],
+      where: topicId == null
+          ? 'account=?'
+          : 'account=? AND (topicId=? OR (kind=? AND remoteId=?))',
+      whereArgs: topicId == null
+          ? [account]
+          : [account, topicId, 'topic', topicNodeId ?? ''],
     );
+  }
+
+  Future<void> markUnavailable(Set<String> reachable) async {
+    for (final m in await messages()) {
+      if (m.status == 'synced' &&
+          m.remoteId.isNotEmpty &&
+          !reachable.contains(m.remoteId)) {
+        await db.update(
+          'messages',
+          {'deleted': 1, 'unread': 0},
+          where: 'account=? AND id=?',
+          whereArgs: [account, m.id],
+        );
+      }
+    }
   }
 
   Future<String?> setting(String key) async {

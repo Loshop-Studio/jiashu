@@ -7,6 +7,7 @@ import 'api.dart';
 import 'data.dart';
 import 'protocol.dart';
 import 'sync.dart';
+import 'topics.dart';
 
 const ink = Color(0xFF203E38),
     paper = Color(0xFFF7F4ED),
@@ -296,6 +297,17 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   Timer? timer;
   StreamSubscription? backgroundEvents;
   List<Message> messages = [];
+  String topicId = '';
+  final drafts = <String, String>{};
+  TopicView get topics => TopicView(messages);
+  Message? get currentTopic => topics.folders[topicId];
+  List<Message> get visibleMessages => topics.children(topicId);
+  bool get canSend =>
+      store != null &&
+      (topicId.isEmpty ||
+          (currentTopic != null &&
+              !currentTopic!.deleted &&
+              currentTopic!.status != 'conflict'));
   String notesStatus = '正在连接云笔记…', columnsStatus = '在线专栏待检查', lastSync = '尚未同步';
   bool syncing = false,
       foreground = true,
@@ -356,6 +368,14 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   Future<void> refresh() async {
     if (store == null) return;
     final list = await store!.messages();
+    final old = {for (final m in messages) m.id: m};
+    for (final m in list) {
+      if (old[m.id] != null && old[m.id]!.contentVersion != m.contentVersion) {
+        for (final url in m.images) {
+          await NetworkImage(url).evict();
+        }
+      }
+    }
     final ns = await store!.setting('notesStatus'),
         cs = await store!.setting('columnsStatus'),
         ls = await store!.setting('lastSync');
@@ -405,10 +425,12 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   }
 
   Future<void> send() async {
-    if (store == null || composer.text.trim().isEmpty) return;
+    if (!canSend || composer.text.trim().isEmpty) return;
+    final target = topicId, body = composer.text.trim();
     try {
-      await SyncEngine(session, store!).enqueue(composer.text.trim());
-      composer.clear();
+      await SyncEngine(session, store!).enqueue(body, topicId: target);
+      drafts.remove(target);
+      if (topicId == target) composer.clear();
       await refresh();
       scrollBottom();
       await sync();
@@ -434,12 +456,101 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   }
 
   Future<void> markRead() async {
-    await store?.markRead();
+    await store?.markRead(topicId: topicId, topicNodeId: topicId);
     await Alerts.plugin.cancel(100);
     await refresh();
     if (mounted) setState(() => notified = false);
     scrollBottom();
   }
+
+  void openTopic(String id) {
+    FocusScope.of(context).unfocus();
+    drafts[topicId] = composer.text;
+    setState(() {
+      topicId = id;
+      composer.text = drafts[id] ?? '';
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (scroll.hasClients) scroll.jumpTo(0);
+    });
+  }
+
+  Future<void> newTopic() async {
+    if (!canSend) return;
+    final parent = topicId;
+    var value = '';
+    final title = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(parent.isEmpty ? '开启话题' : '开启分支话题'),
+        content: TextField(
+          autofocus: true,
+          maxLength: 60,
+          inputFormatters: [
+            FilteringTextInputFormatter.deny(RegExp(r'[\r\n]')),
+          ],
+          decoration: const InputDecoration(hintText: '话题标题，也可以是一句想说的话'),
+          onChanged: (text) => value = text,
+          onSubmitted: (text) => Navigator.pop(context, text),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, value),
+            child: const Text('创建'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || !active || title == null || title.trim().isEmpty) return;
+    try {
+      final id = await SyncEngine(
+        session,
+        store!,
+      ).enqueue(title.trim(), topicId: parent, topic: true);
+      await refresh();
+      if (!mounted || !active) return;
+      openTopic(id);
+      await sync();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(safeError(e))));
+      }
+    }
+  }
+
+  void showUnread() => showModalBottomSheet<void>(
+    context: context,
+    showDragHandle: true,
+    builder: (context) => SafeArea(
+      child: ListView(
+        shrinkWrap: true,
+        children: [
+          const ListTile(
+            title: Text('未读家书'),
+            subtitle: Text('选择消息进入所在话题；已读只标记当前话题'),
+          ),
+          for (final m in messages.where((m) => m.unread && !m.deleted))
+            ListTile(
+              leading: Icon(
+                m.isTopic ? Icons.forum_outlined : Icons.mail_outline,
+              ),
+              title: Text(m.text, maxLines: 2, overflow: TextOverflow.ellipsis),
+              subtitle: Text(topics.folders[m.topicId]?.text ?? '家书 · 日常消息'),
+              onTap: () {
+                Navigator.pop(context);
+                openTopic(m.isTopic ? m.remoteId : m.topicId);
+              },
+            ),
+        ],
+      ),
+    ),
+  );
 
   Future<void> toggleBackground(bool value) async {
     if (store == null) return;
@@ -551,7 +662,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
               ),
               const SizedBox(height: 10),
               const Text(
-                '1. 打开中育云笔记，刷新 / 同步。\n2. 进入根目录里的「家书」。\n3. 打开爸爸 / 妈妈的笔记阅读正文，末尾编号可忽略。\n4. 回复短文字：新建文件夹，把回复写在名称里。\n5. 回复手写或长内容：在「家书」内新建笔记，保存并同步。家书会显示其页面图片。\n\n请在「家书」第一层新建回信，不要直接改写家长的笔记。旧版本的目录短笺仍可读取。',
+                '1. 打开中育云笔记并同步，进入「家书」。\n2. 文件夹就是话题，文件夹名称也能表达消息。\n3. 进入想聊的话题，新建笔记写回复，保存并同步。\n4. 同一文件夹里的每条笔记都是独立发言，不用为每次回复新建文件夹。\n5. 想另开分支时，新建子文件夹，并在里面继续写笔记。\n\n不要改写别人的笔记来回复。家书根目录的旧笔记也会保留。',
                 style: TextStyle(height: 1.7, color: ink),
               ),
               const SizedBox(height: 16),
@@ -575,171 +686,282 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     ),
   );
   @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(
-      title: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Text(
-            '家书',
-            style: TextStyle(fontWeight: FontWeight.w700, letterSpacing: 3),
+  Widget build(BuildContext context) => PopScope(
+    canPop: topicId.isEmpty,
+    onPopInvokedWithResult: (didPop, result) {
+      if (!didPop) openTopic(currentTopic?.topicId ?? '');
+    },
+    child: Scaffold(
+      appBar: AppBar(
+        leading: topicId.isEmpty
+            ? null
+            : IconButton(
+                tooltip: '返回上一级话题',
+                onPressed: () => openTopic(currentTopic?.topicId ?? ''),
+                icon: const Icon(Icons.arrow_back),
+              ),
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              topicId.isEmpty ? '家书' : '话题对话',
+              style: const TextStyle(
+                fontWeight: FontWeight.w700,
+                letterSpacing: 3,
+              ),
+            ),
+            Text(
+              topicId.isEmpty
+                  ? '与孩子的日常 · ${session.roleName}'
+                  : '家书 / ${topics.path(topicId).length} 层话题 · ${session.roleName}',
+              style: const TextStyle(fontSize: 12, color: muted),
+            ),
+          ],
+        ),
+        actions: [
+          IconButton(
+            tooltip: '同步',
+            onPressed: syncing ? null : () => sync(),
+            icon: syncing
+                ? const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.sync),
           ),
-          Text(
-            '与孩子的日常 · ${session.roleName}',
-            style: const TextStyle(fontSize: 12, color: muted),
+          IconButton(
+            tooltip: '设置与孩子回复说明',
+            onPressed: settings,
+            icon: const Icon(Icons.tune),
           ),
         ],
       ),
-      actions: [
-        IconButton(
-          tooltip: '同步',
-          onPressed: syncing ? null : () => sync(),
-          icon: syncing
-              ? const SizedBox(
-                  width: 20,
-                  height: 20,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                )
-              : const Icon(Icons.sync),
-        ),
-        IconButton(
-          tooltip: '设置与孩子回复说明',
-          onPressed: settings,
-          icon: const Icon(Icons.tune),
-        ),
-      ],
-    ),
-    body: SafeArea(
-      child: Column(
-        children: [
-          InkWell(
-            onTap: settings,
-            child: Container(
-              width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
-              color: const Color(0xFFEAEDE5),
-              child: Row(
-                children: [
-                  const Icon(Icons.cloud_outlined, size: 16, color: ink),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      '$notesStatus\n最后成功同步 $lastSync',
-                      style: const TextStyle(
-                        fontSize: 11,
-                        color: ink,
-                        height: 1.6,
+      body: SafeArea(
+        child: Column(
+          children: [
+            InkWell(
+              onTap: settings,
+              child: Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 20,
+                  vertical: 10,
+                ),
+                color: const Color(0xFFEAEDE5),
+                child: Row(
+                  children: [
+                    const Icon(Icons.cloud_outlined, size: 16, color: ink),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '$notesStatus\n最后成功同步 $lastSync',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: ink,
+                          height: 1.6,
+                        ),
                       ),
                     ),
+                    const Icon(Icons.chevron_right, size: 18),
+                  ],
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 10, 18, 6),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          topicId.isEmpty
+                              ? '话题与日常消息'
+                              : currentTopic?.text ?? '话题不可用',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w600,
+                            fontSize: 16,
+                            color: ink,
+                          ),
+                        ),
+                        Text(
+                          topicId.isEmpty
+                              ? '目录开启话题，笔记是独立发言'
+                              : !canSend
+                              ? '话题已删除、移出或发生冲突，暂不能发送'
+                              : '${currentTopic?.role == 'dad'
+                                    ? '爸爸'
+                                    : currentTopic?.role == 'mom'
+                                    ? '妈妈'
+                                    : '孩子'}开启的话题 · 下方消息彼此平级',
+                          style: const TextStyle(fontSize: 11, color: muted),
+                        ),
+                      ],
+                    ),
                   ),
-                  const Icon(Icons.chevron_right, size: 18),
+                  const SizedBox(width: 8),
+                  OutlinedButton.icon(
+                    onPressed: canSend ? newTopic : null,
+                    icon: const Icon(
+                      Icons.create_new_folder_outlined,
+                      size: 18,
+                    ),
+                    label: Text(topicId.isEmpty ? '开启话题' : '开分支'),
+                  ),
                 ],
               ),
             ),
-          ),
-          if (unread > 0 || notified)
-            Material(
-              color: const Color(0xFFE2ECDC),
-              child: ListTile(
-                dense: true,
-                leading: const Icon(Icons.mark_email_unread, color: ink),
-                title: Text(
-                  '$unread 条未读家书',
-                  style: const TextStyle(fontWeight: FontWeight.bold),
-                ),
-                trailing: TextButton(
-                  onPressed: markRead,
-                  child: const Text('查看并已读'),
+            if (unread > 0 || notified)
+              Material(
+                color: const Color(0xFFE2ECDC),
+                child: ListTile(
+                  dense: true,
+                  leading: const Icon(Icons.mark_email_unread, color: ink),
+                  title: Text(
+                    '$unread 条未读家书',
+                    style: const TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  onTap: showUnread,
+                  trailing: TextButton(
+                    onPressed: markRead,
+                    child: const Text('本话题已读'),
+                  ),
                 ),
               ),
-            ),
-          Expanded(
-            child: messages.isEmpty
-                ? Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(32),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const Icon(
-                            Icons.mail_outline,
-                            size: 68,
-                            color: muted,
-                          ),
-                          const SizedBox(height: 20),
-                          const Text(
-                            '第一封家书，从一句问候开始',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              fontSize: 20,
-                              color: ink,
-                              fontWeight: FontWeight.w600,
+            Expanded(
+              child: visibleMessages.isEmpty
+                  ? Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(32),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.mail_outline,
+                              size: 68,
+                              color: muted,
                             ),
-                          ),
-                          const SizedBox(height: 12),
-                          const Text(
-                            '消息会以笔记出现在孩子的云笔记「家书」目录。\n点击右上角设置，查看孩子的回复方式。',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(color: muted, height: 1.7),
-                          ),
-                          const SizedBox(height: 16),
-                          TextButton(
-                            onPressed: settings,
-                            child: const Text('查看通路与使用说明'),
-                          ),
-                        ],
+                            const SizedBox(height: 20),
+                            const Text(
+                              '从一句问候开始',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                fontSize: 20,
+                                color: ink,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 12),
+                            const Text(
+                              '直接发送消息，或开启一个新话题。\n孩子在同一个话题目录里新建笔记即可回复。',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(color: muted, height: 1.7),
+                            ),
+                            const SizedBox(height: 16),
+                            TextButton(
+                              onPressed: settings,
+                              child: const Text('查看通路与使用说明'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    )
+                  : ListView.builder(
+                      controller: scroll,
+                      padding: const EdgeInsets.fromLTRB(18, 20, 18, 18),
+                      itemCount: visibleMessages.length,
+                      itemBuilder: (context, i) => visibleMessages[i].isTopic
+                          ? topicCard(visibleMessages[i])
+                          : bubble(visibleMessages[i]),
+                    ),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 8, 18, 4),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      enabled: canSend,
+                      controller: composer,
+                      minLines: 1,
+                      maxLines: 3,
+                      maxLength: 60,
+                      inputFormatters: [
+                        FilteringTextInputFormatter.deny(RegExp(r'[\r\n]')),
+                      ],
+                      decoration: const InputDecoration(
+                        hintText: '在当前话题发一条消息…',
+                        counterText: '',
                       ),
                     ),
-                  )
-                : ListView.builder(
-                    controller: scroll,
-                    padding: const EdgeInsets.fromLTRB(18, 20, 18, 18),
-                    itemCount: messages.length,
-                    itemBuilder: (context, i) => bubble(messages[i]),
                   ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(18, 8, 18, 4),
-            child: Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: composer,
-                    minLines: 1,
-                    maxLines: 3,
-                    maxLength: 60,
-                    inputFormatters: [
-                      FilteringTextInputFormatter.deny(RegExp(r'[\r\n]')),
-                    ],
-                    decoration: const InputDecoration(
-                      hintText: '写一句想对孩子说的话…',
-                      counterText: '',
+                  const SizedBox(width: 10),
+                  FilledButton(
+                    onPressed: canSend ? send : null,
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(52, 52),
+                      padding: const EdgeInsets.all(14),
                     ),
+                    child: const Icon(Icons.arrow_upward),
                   ),
-                ),
-                const SizedBox(width: 10),
-                FilledButton(
-                  onPressed: store == null ? null : send,
-                  style: FilledButton.styleFrom(
-                    minimumSize: const Size(52, 52),
-                    padding: const EdgeInsets.all(14),
-                  ),
-                  child: const Icon(Icons.arrow_upward),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
-          const Padding(
-            padding: EdgeInsets.only(bottom: 9),
-            child: Text(
-              '云笔记正文发送 · 每条最多 60 字 · 在线专栏待接通',
-              style: TextStyle(fontSize: 10, color: muted),
+            const Padding(
+              padding: EdgeInsets.only(bottom: 9),
+              child: Text(
+                '笔记是平级消息 · 每条最多 60 字 · 在线专栏待接通',
+                style: TextStyle(fontSize: 10, color: muted),
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     ),
   );
+  Widget topicCard(Message m) {
+    final children = topics
+        .children(m.remoteId)
+        .where((c) => !c.deleted)
+        .toList();
+    final count = topics.unreadBelow(m.remoteId);
+    return Card(
+      margin: const EdgeInsets.only(bottom: 16),
+      color: const Color(0xffe9eee5),
+      child: ListTile(
+        contentPadding: const EdgeInsets.symmetric(
+          horizontal: 18,
+          vertical: 10,
+        ),
+        leading: const Icon(Icons.forum_outlined, color: ink),
+        title: Text(
+          m.text,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontWeight: FontWeight.w600),
+        ),
+        subtitle: Text(
+          m.deleted
+              ? '已删除或移出 · 保留本机历史'
+              : m.status != 'synced'
+              ? (m.status == 'conflict' ? '话题位置已改变 · 已停止发送' : '等待同步，可先写消息')
+              : '${children.where((c) => !c.isTopic).length} 条消息 · ${children.where((c) => c.isTopic).length} 个分支${m.edited ? ' · 已编辑' : ''}',
+        ),
+        trailing: count > 0
+            ? Badge(
+                label: Text('$count'),
+                child: const Icon(Icons.chevron_right),
+              )
+            : const Icon(Icons.chevron_right),
+        onTap: () => openTopic(m.remoteId),
+      ),
+    );
+  }
+
   Widget bubble(Message m) {
     final mine = m.role == session.role, child = m.role == 'child';
     final name = child
@@ -747,12 +969,16 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         : m.role == 'dad'
         ? '爸爸'
         : '妈妈';
-    final label = m.status == 'queued'
+    final label = m.deleted
+        ? '已删除或移出 · 保留本机历史'
+        : m.status == 'queued'
         ? '等待发送'
         : m.status == 'uncertain'
         ? '结果待核对 · 会自动重试'
         : m.status == 'conflict'
         ? '远端消息已改动 · 已停止重发'
+        : m.contentVersion.isEmpty && m.remoteId.isNotEmpty
+        ? '页面同步中'
         : '服务器已保存';
     return Align(
       alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
@@ -769,7 +995,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
             Padding(
               padding: const EdgeInsets.only(bottom: 6, left: 4, right: 4),
               child: Text(
-                '$name  ·  ${timeLabel(m.time)}${m.unread ? '  ●' : ''}',
+                '$name  ·  ${timeLabel(m.time)}${m.edited ? ' · 已编辑' : ''}${m.unread ? '  ●' : ''}',
                 style: const TextStyle(color: muted, fontSize: 11),
               ),
             ),
@@ -797,13 +1023,16 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                         onTap: () => Navigator.of(context).push(
                           MaterialPageRoute(
                             builder: (_) => Scaffold(
-                              appBar: AppBar(title: const Text('孩子的笔记')),
+                              appBar: AppBar(title: const Text('消息笔记')),
                               body: Center(
                                 child: InteractiveViewer(
                                   minScale: .5,
                                   maxScale: 5,
                                   child: Image.network(
                                     image,
+                                    key: ValueKey(
+                                      '${m.id}:${m.contentVersion}:$image',
+                                    ),
                                     errorBuilder: (_, _, _) =>
                                         const Text('图片加载失败，请检查网络'),
                                   ),
@@ -814,6 +1043,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                         ),
                         child: Image.network(
                           image,
+                          key: ValueKey('${m.id}:${m.contentVersion}:$image'),
                           cacheWidth: 800,
                           loadingBuilder: (context, child, loading) =>
                               loading == null

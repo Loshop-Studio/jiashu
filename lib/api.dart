@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:typed_data';
+import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 import 'data.dart';
 import 'protocol.dart';
@@ -178,7 +179,10 @@ class SchoolApi {
     );
   }
 
-  Future<List<String>> previews(String id) async {
+  Future<List<String>> previews(String id) async =>
+      (await noteContent(id)).images;
+
+  Future<({List<String> images, String digest})> noteContent(String id) async {
     final query = NotesCodec().encode('fileId=$id');
     final d = await call(
       '/CloudNotes/api/Resources/GetByFileId?$query',
@@ -189,15 +193,28 @@ class SchoolApi {
         d['resourceList'] is! List) {
       throw const ApiFailure('笔记页面身份不匹配');
     }
-    final rows =
-        (d['resourceList'] as List)
-            .where((e) => '${e['resourceType']}' == '2')
+    final resources = (d['resourceList'] as List)
+        .where((r) => r['wasDeleted'] != true && r['wasDeleted'] != 1)
+        .toList();
+    for (final r in resources) {
+      if ('${r['fileId']}' != id || '${r['userId']}' != session.userId) {
+        throw const ApiFailure('笔记资源身份不匹配');
+      }
+    }
+    final fingerprints =
+        resources
+            .map(
+              (r) =>
+                  '${r['pageIndex']}|${r['resourceType']}|${r['md5'] ?? r['ossImageUrl']}',
+            )
             .toList()
-          ..sort(
-            (a, b) => (int.tryParse('${a['pageIndex']}') ?? 0).compareTo(
-              int.tryParse('${b['pageIndex']}') ?? 0,
-            ),
-          );
+          ..sort();
+    final rows = resources.where((e) => '${e['resourceType']}' == '2').toList()
+      ..sort(
+        (a, b) => (int.tryParse('${a['pageIndex']}') ?? 0).compareTo(
+          int.tryParse('${b['pageIndex']}') ?? 0,
+        ),
+      );
     final images = <String>[];
     for (final r in rows) {
       if ('${r['fileId']}' != id || '${r['userId']}' != session.userId) {
@@ -214,7 +231,10 @@ class SchoolApi {
       }
       images.add(u.replace(scheme: 'https', port: 443).toString());
     }
-    return images;
+    return (
+      images: images,
+      digest: sha256.convert(utf8.encode(jsonEncode(fingerprints))).toString(),
+    );
   }
 
   Future<void> addNativeNote(

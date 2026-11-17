@@ -6,6 +6,7 @@ import 'data.dart';
 import 'protocol.dart';
 import 'native_note.dart';
 import 'auth.dart';
+import 'topics.dart';
 
 class SyncResult {
   final int incoming;
@@ -21,7 +22,11 @@ class SyncEngine {
   final bool Function()? isActive;
   SyncEngine(this.session, this.store, {this.apiFactory, this.isActive});
   static String newId() => const Uuid().v4().replaceAll('-', '');
-  Future<void> enqueue(String body) async {
+  Future<String> enqueue(
+    String body, {
+    String topicId = '',
+    bool topic = false,
+  }) async {
     final id = newId();
     letterTitle(session.role, id, body);
     await store.put(
@@ -31,9 +36,21 @@ class SyncEngine {
         text: body,
         time: DateTime.now().millisecondsSinceEpoch,
         status: 'queued',
+        kind: topic ? 'topic' : 'note',
+        topicId: topicId,
+        remoteId: topic ? id : NativeNote.fileId(id),
       ),
     );
+    return id;
   }
+
+  static String digest(String value) =>
+      sha256.convert(utf8.encode(value)).toString();
+  static String remoteId(Message m) => m.remoteId.isNotEmpty
+      ? m.remoteId
+      : m.isTopic
+      ? m.id
+      : NativeNote.fileId(m.id);
 
   Future<SyncResult> run({bool checkColumns = false}) async {
     final lease = newId();
@@ -95,119 +112,199 @@ class SyncEngine {
       );
       if (roots.length != 1) throw const ApiFailure('未能确认家书私有目录');
       await store.set('folderVerified', '1');
-      // Reconcile readback BEFORE retries, including requests that previously timed out.
-      final children = notes
-          .where((n) => '${n['parentId']}' == folder)
-          .toList();
-      final baseline = await store.setting('baseline') != '1';
-      final remoteIds = <String>{};
-      for (final n in children) {
+      var tree = NoteTree(notes, folder);
+      final baseline = await store.setting('treeBaseline') != '1';
+      final previous = await store.messages();
+      final byRemote = {
+        for (final m in previous.where((m) => m.remoteId.isNotEmpty))
+          m.remoteId: m,
+      };
+      var warnings = tree.excluded, periodicBudget = 20;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      // Oldest resource checks first so unchanged notes cannot starve one another.
+      final nodes = tree.nodes.values.toList()
+        ..sort(
+          (a, b) => (byRemote['${a['fileId']}']?.resourceCheckedAt ?? 0)
+              .compareTo(byRemote['${b['fileId']}']?.resourceCheckedAt ?? 0),
+        );
+      for (final n in nodes) {
         await checkpoint();
-        final type = '${n['type']}';
-        if (type != '0' && type != '12') continue;
-        final title = '${n['fileName'] ?? ''}';
+        final fileId = '${n['fileId']}', title = '${n['fileName'] ?? ''}';
+        final topic = '${n['type']}' == '0';
         final parsed = parseLetter(title);
-        final fileId = '${n['fileId']}';
-        // A protocol message ID must match its server file ID.
         final expectedId = parsed == null
             ? null
-            : type == '12'
-            ? NativeNote.fileId(parsed.id)
-            : parsed.id;
-        final valid = parsed != null && expectedId == fileId ? parsed : null;
-        final id = valid?.id ?? 'note:$fileId';
-        remoteIds.add(id);
-        final version = sha256
-            .convert(utf8.encode('$title|${n['version']}|${n['updateTime']}'))
-            .toString();
-        final old = await store.get(id);
-        if (old?.version == version && old?.status == 'synced') continue;
-        final images = type == '12' ? await api.previews(fileId) : <String>[];
-        if (valid != null && type == '12' && images.isEmpty) {
-          throw const ApiFailure('笔记已登记，页面资源待核对');
+            : topic
+            ? parsed.id
+            : NativeNote.fileId(parsed.id);
+        final valid = expectedId == fileId ? parsed : null;
+        final id = byRemote[fileId]?.id ?? valid?.id ?? 'note:$fileId';
+        final old = byRemote[fileId] ?? await store.get(id);
+        if (old?.status == 'conflict') continue;
+        if (old != null &&
+            (old.status == 'queued' || old.status == 'uncertain') &&
+            (title != letterTitle(old.role, old.id, old.text) ||
+                '${n['parentId']}' !=
+                    (old.topicId.isEmpty ? folder : old.topicId) ||
+                old.isTopic != topic)) {
+          await store.put(old.withStatus('conflict'));
+          continue;
         }
-        final time =
-            DateTime.tryParse('${n['createTime']}')?.millisecondsSinceEpoch ??
-            DateTime.now().millisecondsSinceEpoch;
+        final version = digest('$title|${n['version']}|${n['updateTime']}');
+        var images = old?.images ?? <String>[];
+        var content = topic ? digest(title) : old?.contentVersion ?? '';
+        var checked = old?.resourceCheckedAt ?? 0;
+        var resourceFailed = false;
+        final changed =
+            old == null || old.version != version || content.isEmpty;
+        if (!topic &&
+            (changed || (now - checked >= 300000 && periodicBudget > 0))) {
+          if (!changed) periodicBudget--;
+          try {
+            final result = await api.noteContent(fileId);
+            if (result.images.isEmpty) throw const ApiFailure('笔记页面尚未同步');
+            images = result.images;
+            content = digest('$title|${result.digest}');
+            checked = now;
+          } on LoginRequired {
+            rethrow;
+          } catch (_) {
+            warnings++;
+            resourceFailed = true;
+          }
+        }
+        // Title-only arrival is visible immediately; a delayed preview is not
+        // another new message. A broken note cannot block other topic branches.
+        final pending = resourceFailed && old != null && old.status != 'synced';
         if (await store.ingest(
           Message(
             id: id,
             role: valid?.role ?? 'child',
             text: valid?.body ?? title,
-            time: time,
-            version: version,
+            time:
+                DateTime.tryParse(
+                  '${n['createTime']}',
+                )?.millisecondsSinceEpoch ??
+                now,
+            kind: topic ? 'topic' : 'note',
+            remoteId: fileId,
+            topicId: '${n['parentId']}' == folder ? '' : '${n['parentId']}',
+            version: resourceFailed ? old?.version ?? '' : version,
+            contentVersion: content,
+            resourceCheckedAt: checked,
             images: images,
+            status: pending ? 'uncertain' : 'synced',
           ),
           baseline: baseline,
         )) {
           incoming++;
         }
       }
+      await store.markUnavailable(tree.nodes.keys.toSet());
+      await store.set('treeBaseline', '1');
       await store.set('baseline', '1');
-      for (final m in (await store.messages()).where(
-        (m) => m.status == 'queued' || m.status == 'uncertain',
-      )) {
-        if (isActive?.call() == false) return SyncResult(incoming, '同步已停止');
-        if (remoteIds.contains(m.id)) continue;
-        if (notes.any(
-          (n) =>
-              '${n['fileId']}' == m.id ||
-              '${n['fileId']}' == NativeNote.fileId(m.id),
-        )) {
-          await store.put(
+      final pending = (await store.messages())
+          .where((m) => m.status == 'queued' || m.status == 'uncertain')
+          .toList();
+      while (pending.isNotEmpty) {
+        var progressed = false;
+        for (final m in List<Message>.of(pending)) {
+          await checkpoint();
+          final target = m.topicId.isEmpty ? folder : m.topicId;
+          final fileId = remoteId(m);
+          final targetBlocked = (await store.messages()).any(
+            (p) =>
+                p.isTopic &&
+                remoteId(p) == target &&
+                (p.deleted || p.status == 'conflict'),
+          );
+          if (targetBlocked) {
+            await store.put(m.withStatus('conflict'));
+            pending.remove(m);
+            progressed = true;
+            continue;
+          }
+          // A previously registered note with delayed resources is read again,
+          // never re-uploaded just because its preview is temporarily missing.
+          if (tree.nodes.containsKey(fileId)) {
+            pending.remove(m);
+            progressed = true;
+            continue;
+          }
+          if (!tree.folders.contains(target)) {
+            if (pending.any((p) => p.isTopic && remoteId(p) == target)) {
+              continue;
+            }
+            await store.put(m.withStatus('conflict'));
+            pending.remove(m);
+            progressed = true;
+            continue;
+          }
+          if (notes.any(
+            (n) => '${n['fileId']}' == fileId || '${n['fileId']}' == m.id,
+          )) {
+            await store.put(m.withStatus('conflict'));
+            pending.remove(m);
+            progressed = true;
+            continue;
+          }
+          await store.put(m.withStatus('uncertain'));
+          if (m.isTopic) {
+            await api.addFolder(
+              fileId,
+              target,
+              letterTitle(m.role, m.id, m.text),
+            );
+          } else {
+            await api.addNativeNote(m, target, checkpoint: checkpoint);
+          }
+          notes = await api.allNotes();
+          tree = NoteTree(notes, folder);
+          final n = tree.nodes[fileId];
+          if (n == null ||
+              '${n['parentId']}' != target ||
+              '${n['type']}' != (m.isTopic ? '0' : '12') ||
+              n['fileName'] != letterTitle(m.role, m.id, m.text)) {
+            throw const ApiFailure('发送结果待核对，暂未确认服务器保存');
+          }
+          final result = m.isTopic ? null : await api.noteContent(fileId);
+          if (result != null && result.images.isEmpty) {
+            throw const ApiFailure('笔记已登记，页面资源待核对');
+          }
+          final title = '${n['fileName']}';
+          await store.ingest(
             Message(
               id: m.id,
               role: m.role,
               text: m.text,
               time: m.time,
-              status: 'conflict',
+              kind: m.kind,
+              remoteId: fileId,
+              topicId: m.topicId,
+              images: result?.images ?? [],
+              resourceCheckedAt: now,
+              version: digest('$title|${n['version']}|${n['updateTime']}'),
+              contentVersion: digest(
+                m.isTopic ? title : '$title|${result!.digest}',
+              ),
             ),
+            baseline: true,
           );
-          continue; // Never overwrite a remote message that somebody renamed or moved.
+          pending.remove(m);
+          progressed = true;
         }
-        // Keep a stable ID. Network failure must never produce a second message.
-        await store.put(
-          Message(
-            id: m.id,
-            role: m.role,
-            text: m.text,
-            time: m.time,
-            status: 'uncertain',
-          ),
-        );
-        await api.addNativeNote(m, folder, checkpoint: checkpoint);
-        final verify = await api.allNotes();
-        final matches = verify.where(
-          (n) =>
-              '${n['fileId']}' == NativeNote.fileId(m.id) &&
-              '${n['type']}' == '12' &&
-              '${n['parentId']}' == folder &&
-              n['fileName'] == letterTitle(m.role, m.id, m.text),
-        );
-        if (matches.length != 1) throw const ApiFailure('发送结果待核对，暂未确认服务器保存');
-        final n = matches.first;
-        final images = await api.previews(NativeNote.fileId(m.id));
-        if (images.isEmpty) throw const ApiFailure('笔记已登记，页面资源待核对');
-        await store.ingest(
-          Message(
-            id: m.id,
-            role: m.role,
-            text: m.text,
-            time: m.time,
-            images: images,
-            version: sha256
-                .convert(
-                  utf8.encode(
-                    '${n['fileName']}|${n['version']}|${n['updateTime']}',
-                  ),
-                )
-                .toString(),
-          ),
-          baseline: true,
-        );
+        if (!progressed) {
+          for (final m in pending) {
+            await store.put(m.withStatus('conflict'));
+          }
+          break; // Locally corrupt/cyclic parent dependencies cannot loop forever.
+        }
       }
       await store.set('lastSync', DateTime.now().toIso8601String());
-      await store.set('notesStatus', '云笔记已同步 · 原生图片笔记');
+      await store.set(
+        'notesStatus',
+        warnings == 0 ? '云笔记已同步 · 话题对话' : '话题已同步 · $warnings 项页面待同步或目录不可用',
+      );
       await store.set('failures', '0');
       await store.set('nextSync', '0');
       if (checkColumns) {
