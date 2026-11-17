@@ -1,24 +1,35 @@
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'data.dart';
 import 'protocol.dart';
+import 'native_note.dart';
 
 class SchoolApi {
-  final Session session;
+  Session session;
   final http.Client client;
-  SchoolApi(this.session, {http.Client? client})
-    : client = client ?? http.Client();
+  final Future<Uint8List> Function(Message)? pageRenderer;
+  final Future<Session> Function(String? rejectedToken)? authorize;
+  final Future<void> Function()? onLoginRejected;
+  SchoolApi(
+    this.session, {
+    http.Client? client,
+    this.pageRenderer,
+    this.authorize,
+    this.onLoginRejected,
+  }) : client = client ?? http.Client();
   static Future<Session> login(
     String school,
     String username,
     String password,
     String role,
-    bool allowHttp,
-  ) async {
+    bool allowHttp, {
+    http.Client? httpClient,
+  }) async {
     if (!RegExp(r'^[a-zA-Z0-9_-]{1,40}$').hasMatch(school)) {
       throw const ApiFailure('请输入正确的学校代码');
     }
-    final client = http.Client();
+    final client = httpClient ?? http.Client();
     try {
       final discovery = await client
           .get(Uri.https('hagateway.zyai.cc', '/api/discovery/$school'))
@@ -35,7 +46,7 @@ class SchoolApi {
         throw const ApiFailure('学校网关返回了未识别的服务器地址');
       }
       if (base.scheme == 'http' && !allowHttp) {
-        throw const ApiFailure('该学校仅提供 HTTP，请先阅读并确认登录页的传输说明');
+        throw const LoginRequired('该学校仅提供 HTTP，请重新登录并确认传输说明');
       }
       final request = http.Request('POST', base.resolve('/api/TokenAuth/Login'))
         ..followRedirects = false
@@ -50,21 +61,30 @@ class SchoolApi {
           'password': password,
           'clientType': 1,
         });
-      final response = await http.Response.fromStream(
-        await client.send(request).timeout(const Duration(seconds: 20)),
-      );
-      final result = unwrap(
-        response.statusCode,
-        jsonDecode(utf8.decode(response.bodyBytes)),
-      );
+      final response = await (() async => http.Response.fromStream(
+        await client.send(request),
+      ))().timeout(const Duration(seconds: 20));
+      if (response.statusCode == 401 || response.statusCode == 403) {
+        throw const LoginRequired('账号或密码未被接受，请重新登录');
+      }
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw ApiFailure('登录服务暂不可用（HTTP ${response.statusCode}）');
+      }
+      final envelope = jsonDecode(utf8.decode(response.bodyBytes));
+      if (envelope is Map && envelope['success'] == false) {
+        throw const LoginRequired('账号或密码未被接受，请重新登录；如需验证请先使用官方 App');
+      }
+      final result = unwrap(response.statusCode, envelope);
+      if (result is Map &&
+          (result['needSmsVerification'] == true ||
+              result['needSmsVerify'] == true ||
+              result['needChangePwd'] == true)) {
+        throw const LoginRequired('请先在官方 App 完成验证或修改密码，再重新登录家书');
+      }
       if (result is! Map ||
           result['roleType'] != 1 ||
           result['accessToken'] is! String) {
-        throw const ApiFailure('需要有效的学生账号');
-      }
-      if (result['needSmsVerification'] == true ||
-          result['needChangePwd'] == true) {
-        throw const ApiFailure('请先在官方 App 完成验证或修改密码');
+        throw const LoginRequired('需要有效的学生账号，请重新登录');
       }
       final token = result['accessToken'] as String;
       return Session(
@@ -77,38 +97,58 @@ class SchoolApi {
         userId: principalFromToken(token),
       );
     } finally {
-      client.close();
+      if (httpClient == null) client.close();
     }
   }
 
   Future<dynamic> call(String path, {Object? body, bool notes = false}) async {
-    final codec = notes ? NotesCodec() : null;
-    final request =
-        http.Request(
-            body == null ? 'GET' : 'POST',
-            Uri.parse('${session.base}$path'),
-          )
-          ..followRedirects = false
-          ..headers.addAll({
-            'Authorization': 'Bearer ${session.token}',
-            'AppName': 'WebClient',
-            'AppVersion': '0',
-            'ClientCode': session.client,
-            'Content-Type': 'application/json',
-          });
-    if (body != null) {
-      request.body = notes ? codec!.encode(jsonEncode(body)) : jsonEncode(body);
+    if (authorize != null) session = await authorize!(null);
+    for (var attempt = 0; attempt < 2; attempt++) {
+      final requestSession = session;
+      final codec = notes ? NotesCodec() : null;
+      final request =
+          http.Request(
+              body == null ? 'GET' : 'POST',
+              Uri.parse('${requestSession.base}$path'),
+            )
+            ..followRedirects = false
+            ..headers.addAll({
+              'Authorization': 'Bearer ${requestSession.token}',
+              'AppName': 'WebClient',
+              'AppVersion': '0',
+              'ClientCode': requestSession.client,
+              'Content-Type': 'application/json',
+            });
+      if (body != null) {
+        request.body = notes
+            ? codec!.encode(jsonEncode(body))
+            : jsonEncode(body);
+      }
+      final response = await (() async => http.Response.fromStream(
+        await client.send(request),
+      ))().timeout(const Duration(seconds: 25));
+      // Only a definite authentication rejection may replay a request. Network
+      // timeouts and permission-denied 403 responses are never replayed here.
+      if (response.statusCode == 401 && authorize != null) {
+        if (attempt == 0) {
+          session = await authorize!(requestSession.token);
+          continue;
+        }
+        await onLoginRejected?.call();
+        throw const LoginRequired('自动登录后仍被拒绝，请重新登录或在官方 App 完成验证');
+      }
+      if (response.statusCode == 401 || response.statusCode == 403) {
+        return unwrap(response.statusCode, {});
+      }
+      dynamic envelope;
+      try {
+        envelope = jsonDecode(utf8.decode(response.bodyBytes));
+      } catch (_) {
+        throw ApiFailure('服务器响应无法解析（HTTP ${response.statusCode}）');
+      }
+      return unwrap(response.statusCode, envelope, codec: codec);
     }
-    final response = await (() async => http.Response.fromStream(
-      await client.send(request),
-    ))().timeout(const Duration(seconds: 25));
-    dynamic envelope;
-    try {
-      envelope = jsonDecode(utf8.decode(response.bodyBytes));
-    } catch (_) {
-      throw ApiFailure('服务器响应无法解析（HTTP ${response.statusCode}）');
-    }
-    return unwrap(response.statusCode, envelope, codec: codec);
+    throw const LoginRequired('请重新登录');
   }
 
   Future<List<Map<String, dynamic>>> allNotes() async {
@@ -175,6 +215,49 @@ class SchoolApi {
       images.add(u.replace(scheme: 'https', port: 443).toString());
     }
     return images;
+  }
+
+  Future<void> addNativeNote(
+    Message message,
+    String parent, {
+    Future<void> Function()? checkpoint,
+  }) async {
+    final now = DateTime.now();
+    final plan = await NativeNote.prepare(
+      session.userId,
+      message,
+      now,
+      pageImage: await pageRenderer?.call(message),
+    );
+    await checkpoint?.call();
+    final sts = await call(
+      '/api/services/app/ObjectStorage/GenerateTokenV2Async',
+      body: plan.tokenRequest(now),
+    );
+    if (sts is! Map) throw const ApiFailure('服务器未返回上传凭据');
+    if (plan.day != NativeNote.chinaDay(DateTime.now())) {
+      throw const ApiFailure('已跨过北京时间午夜，请稍后重试');
+    }
+    await plan.upload(client, sts, checkpoint: checkpoint);
+    final root = NativeNote.endpoint(sts['endpoint']);
+    await checkpoint?.call();
+    await call(
+      '/CloudNotes/api/Resources/AddOrUpdate',
+      body: plan.resources(root, now),
+      notes: true,
+    );
+    await checkpoint?.call();
+    await call(
+      '/CloudNotes/api/Notes/AddOrUpdate',
+      body: {
+        'fileId': plan.id,
+        'fileName': letterTitle(message.role, message.id, message.text),
+        'parentId': parent,
+        'type': '12',
+        'fileUrl': root.resolve(plan.prefix).toString(),
+      },
+      notes: true,
+    );
   }
 
   Future<int> columnPagesCount() async {

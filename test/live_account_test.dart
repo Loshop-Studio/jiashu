@@ -3,17 +3,25 @@
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
+import 'package:crypto/crypto.dart';
+import 'package:http/http.dart' as http;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqlite3/open.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:jiashu/api.dart';
 import 'package:jiashu/data.dart';
 import 'package:jiashu/sync.dart';
+import 'package:jiashu/native_note.dart';
+import 'package:jiashu/protocol.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   final raw = Platform.environment['JIASHU_LIVE_SESSION'];
+  if (raw != null) {
+    HttpOverrides.global = null; // Explicit opt-in real HTTP test.
+  }
   test(
-    'Authenticated Dart adapter sends and reconciles one isolated short letter',
+    'Authenticated Dart adapter uploads a native note and verifies all nine objects',
     () async {
       final state = jsonDecode(raw!);
       final context = state['context'];
@@ -53,7 +61,15 @@ void main() {
         );
         await store.set('folder', folder);
         await store.set('folderVerified', '1');
-        final engine = SyncEngine(s, store);
+        final engine = SyncEngine(
+          s,
+          store,
+          apiFactory: (session) => SchoolApi(
+            session,
+            pageRenderer: (_) =>
+                File('test/fixtures/native-page.png').readAsBytes(),
+          ),
+        );
         await engine.enqueue('家书安卓接口联调，测试结束自动清理。');
         created = (await store.messages()).single.id;
         final result = await engine.run(checkColumns: true);
@@ -65,20 +81,52 @@ void main() {
         final after = await api.allNotes();
         expect(
           after
-              .where((n) => n['fileId'] == created && n['parentId'] == folder)
+              .where(
+                (n) =>
+                    n['fileId'] == NativeNote.fileId(created!) &&
+                    n['parentId'] == folder &&
+                    '${n['type']}' == '12',
+              )
               .length,
           1,
         );
+        final id = NativeNote.fileId(created);
+        final d = await api.call(
+          '/CloudNotes/api/Resources/GetByFileId?${NotesCodec().encode('fileId=$id')}',
+          notes: true,
+        );
+        expect('${d['userId']}', s.userId);
+        final resources = d['resourceList'] as List;
+        expect(resources.length, 9);
+        final download = http.Client();
+        try {
+          for (final r in resources) {
+            expect('${r['fileId']}', id);
+            expect('${r['userId']}', s.userId);
+            final uri = Uri.parse(r['ossImageUrl']);
+            NativeNote.endpoint(uri.replace(path: '').toString());
+            final response = await download
+                .get(uri.replace(scheme: 'https'))
+                .timeout(const Duration(seconds: 25));
+            expect(response.statusCode, 200);
+            expect(
+              md5.convert(response.bodyBytes).toString().toUpperCase(),
+              '${r['md5']}'.toUpperCase(),
+            );
+          }
+        } finally {
+          download.close();
+        }
       } finally {
         if (created != null) {
           await api.call(
             '/CloudNotes/api/Notes/Delete',
-            body: [created],
+            body: [NativeNote.fileId(created)],
             notes: true,
           );
           final cleaned = await api.allNotes();
           expect(
-            cleaned.any((n) => n['fileId'] == created),
+            cleaned.any((n) => n['fileId'] == NativeNote.fileId(created!)),
             false,
             reason: 'Isolated test message must be removed',
           );

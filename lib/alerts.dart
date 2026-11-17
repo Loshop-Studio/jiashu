@@ -66,6 +66,33 @@ class Alerts {
       ),
     );
   }
+
+  static Future<void> authentication(
+    Session session,
+    Store store,
+    SyncResult result,
+  ) async {
+    if (!result.requiresLogin) return;
+    final notice = '${session.loginId}:${result.status}';
+    if (await store.setting('authNotice') == notice) return;
+    await plugin.show(
+      101,
+      '家书需要重新登录',
+      result.status,
+      const NotificationDetails(
+        android: AndroidNotificationDetails(
+          'letters',
+          '孩子的新消息',
+          importance: Importance.high,
+          priority: Priority.high,
+          visibility: NotificationVisibility.private,
+          icon: 'ic_bg_service_small',
+          autoCancel: true,
+        ),
+      ),
+    );
+    await store.set('authNotice', notice);
+  }
 }
 
 Future<void> configureBackground() async {
@@ -127,6 +154,7 @@ void backgroundMain(ServiceInstance service) async {
         isActive: () => !stopped,
       ).run();
       if (stopped) return;
+      await Alerts.authentication(session, store, result);
       await Alerts.incoming(result.incoming);
       service.invoke('updated', {
         'account': session.account,

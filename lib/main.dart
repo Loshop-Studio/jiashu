@@ -114,7 +114,8 @@ class _LoginPageState extends State<LoginPage> {
         role,
         allowHttp,
       );
-      await Vault.save(s);
+      await Vault.save(s, password: password.text, allowHttp: allowHttp);
+      await Alerts.plugin.cancel(101);
       password.clear();
       if (mounted) widget.onLogin(s);
     } catch (e) {
@@ -242,7 +243,7 @@ class _LoginPageState extends State<LoginPage> {
                     style: TextStyle(fontSize: 13),
                   ),
                   subtitle: const Text(
-                    '密码和消息可能被网络中间方读取。本机不保存密码。',
+                    '密码和消息可能被网络中间方读取。本机密码加密保存，用于自动登录。',
                     style: TextStyle(fontSize: 12),
                   ),
                 ),
@@ -380,6 +381,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         isActive: () => active,
       ).run(checkColumns: checkColumns);
       if (!active) return;
+      await Alerts.authentication(session, store!, result);
       await refresh();
       if (result.incoming > 0) {
         await Alerts.incoming(result.incoming);
@@ -465,6 +467,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     FlutterBackgroundService().invoke('stop');
     await Vault.clear();
     await Alerts.plugin.cancel(100);
+    await Alerts.plugin.cancel(101);
     if (mounted) widget.onLogout();
   }
 
@@ -492,6 +495,13 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
               Text(
                 '${session.username} · ${session.school} · ${session.roleName}',
                 style: const TextStyle(color: muted),
+              ),
+              const Padding(
+                padding: EdgeInsets.only(top: 10),
+                child: Text(
+                  '密码加密保存在本机，用于登录过期后自动恢复。退出登录会清除保存的密码。旧版升级后请先重新登录一次。',
+                  style: TextStyle(fontSize: 12, color: muted, height: 1.6),
+                ),
               ),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
@@ -541,7 +551,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
               ),
               const SizedBox(height: 10),
               const Text(
-                '1. 打开中育云笔记，刷新 / 同步。\n2. 进入根目录里的「家书」。\n3. 爸爸 / 妈妈的短笺显示为目录名，末尾编号可忽略。\n4. 回复短文字：新建文件夹，把回复写在名称里。\n5. 回复手写或长内容：在「家书」内新建笔记，保存并同步。家书会显示其页面图片。\n\n请在「家书」第一层回复，不要把回复放进某条短笺的子目录。当前原生笔记正文发送尚未接通。',
+                '1. 打开中育云笔记，刷新 / 同步。\n2. 进入根目录里的「家书」。\n3. 打开爸爸 / 妈妈的笔记阅读正文，末尾编号可忽略。\n4. 回复短文字：新建文件夹，把回复写在名称里。\n5. 回复手写或长内容：在「家书」内新建笔记，保存并同步。家书会显示其页面图片。\n\n请在「家书」第一层新建回信，不要直接改写家长的笔记。旧版本的目录短笺仍可读取。',
                 style: TextStyle(height: 1.7, color: ink),
               ),
               const SizedBox(height: 16),
@@ -668,7 +678,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                           ),
                           const SizedBox(height: 12),
                           const Text(
-                            '短笺会出现在孩子的云笔记「家书」目录。\n点击右上角设置，查看孩子的回复方式。',
+                            '消息会以笔记出现在孩子的云笔记「家书」目录。\n点击右上角设置，查看孩子的回复方式。',
                             textAlign: TextAlign.center,
                             style: TextStyle(color: muted, height: 1.7),
                           ),
@@ -722,7 +732,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           const Padding(
             padding: EdgeInsets.only(bottom: 9),
             child: Text(
-              '短笺目录模式 · 每条最多 60 字 · 在线专栏待接通',
+              '云笔记正文发送 · 每条最多 60 字 · 在线专栏待接通',
               style: TextStyle(fontSize: 10, color: muted),
             ),
           ),

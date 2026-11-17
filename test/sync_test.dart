@@ -10,8 +10,10 @@ import 'package:jiashu/api.dart';
 import 'package:jiashu/data.dart';
 import 'package:jiashu/protocol.dart';
 import 'package:jiashu/sync.dart';
+import 'native_fixture.dart';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   sqfliteFfiInit();
   if (Platform.isWindows) {
     open.overrideFor(
@@ -81,48 +83,41 @@ void main() {
   test(
     'Lost send response reconciles by ID without duplicate mutation',
     () async {
-      var posts = 0;
-      final notes = <Map<String, dynamic>>[
-        {
-          'fileId': 'root',
-          'parentId': '0',
-          'fileName': '家书',
-          'type': 0,
-          'shared': false,
-        },
-      ];
+      final fixture = NativeFixture()..loseFinalResponse = true;
       await store.set('folder', 'root');
-      SchoolApi factory(Session s) => SchoolApi(
-        s,
-        client: MockClient((r) async {
-          final codec = NotesCodec();
-          if (r.method == 'POST') {
-            posts++;
-            notes.add(
-              Map<String, dynamic>.from(codec.decode(r.body))
-                ..addAll({'version': 1, 'shared': false}),
-            );
-            throw http.ClientException('response lost');
-          }
-          return http.Response(
-            jsonEncode({
-              'code': 0,
-              'data': codec.encode(
-                jsonEncode({'userId': '123', 'noteList': notes}),
-              ),
-            }),
-            200,
-          );
-        }),
-      );
-      final engine = SyncEngine(session, store, apiFactory: factory);
+      final engine = SyncEngine(session, store, apiFactory: fixture.api);
       await engine.enqueue('吃饭了吗');
       await engine.run();
       expect((await store.messages()).single.status, 'uncertain');
       await engine.run();
-      expect(posts, 1);
+      expect(fixture.registrations, 1);
+      expect(fixture.tokens, 1);
+      expect(fixture.order, [...List.filled(9, 'put'), 'resources', 'note']);
       expect((await store.messages()).single.status, 'synced');
       expect((await store.messages()).single.unread, false);
+      expect((await store.messages()).single.images, hasLength(1));
+      // Another parent's installation reads the same native note, not a child message.
+      final otherDb = Store(db, 'fresh-install');
+      final other = SyncEngine(session, otherDb, apiFactory: fixture.api);
+      expect((await other.run()).incoming, 0);
+      expect((await otherDb.messages()).single.role, 'dad');
+    },
+  );
+  test(
+    'Interrupted asset upload retries one stable note and resource set',
+    () async {
+      final fixture = NativeFixture()..failOneUpload = true;
+      await store.set('folder', 'root');
+      final engine = SyncEngine(session, store, apiFactory: fixture.api);
+      await engine.enqueue('测试上传中断');
+      await engine.run();
+      expect(fixture.registrations, 0);
+      expect(fixture.resources, isEmpty);
+      expect((await store.messages()).single.status, 'uncertain');
+      expect((await engine.run()).status, '同步完成');
+      expect(fixture.registrations, 1);
+      expect(fixture.objects, hasLength(9));
+      expect((await store.messages()).single.status, 'synced');
     },
   );
   test('Denied or foreign account cannot cause any writes', () async {

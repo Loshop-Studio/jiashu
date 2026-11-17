@@ -4,11 +4,14 @@ import 'package:uuid/uuid.dart';
 import 'api.dart';
 import 'data.dart';
 import 'protocol.dart';
+import 'native_note.dart';
+import 'auth.dart';
 
 class SyncResult {
   final int incoming;
   final String status;
-  const SyncResult(this.incoming, this.status);
+  final bool requiresLogin;
+  const SyncResult(this.incoming, this.status, {this.requiresLogin = false});
 }
 
 class SyncEngine {
@@ -35,7 +38,21 @@ class SyncEngine {
   Future<SyncResult> run({bool checkColumns = false}) async {
     final lease = newId();
     if (!await store.lock(lease)) return const SyncResult(0, '另一个同步任务正在运行');
-    final api = apiFactory?.call(session) ?? SchoolApi(session);
+    Future<void> checkpoint() async {
+      if (isActive?.call() == false || !await store.renewLock(lease)) {
+        throw const ApiFailure('同步已停止，稍后重新核对发送结果');
+      }
+    }
+
+    final auth = AuthCoordinator(session, store, checkpoint: checkpoint);
+    final api =
+        apiFactory?.call(session) ??
+        SchoolApi(
+          session,
+          authorize: auth.authorize,
+          onLoginRejected: auth.rejectedAfterLogin,
+        );
+
     var incoming = 0;
     try {
       var notes = await api.allNotes();
@@ -66,6 +83,7 @@ class SyncEngine {
         if (await store.setting('folderVerified') == '1') {
           throw const ApiFailure('家书目录已被移走或删除，请在云笔记恢复后重试');
         }
+        await checkpoint();
         await api.addFolder(folder, '0', '家书');
         notes = await api.allNotes();
       }
@@ -84,13 +102,19 @@ class SyncEngine {
       final baseline = await store.setting('baseline') != '1';
       final remoteIds = <String>{};
       for (final n in children) {
+        await checkpoint();
         final type = '${n['type']}';
         if (type != '0' && type != '12') continue;
         final title = '${n['fileName'] ?? ''}';
-        final parsed = type == '0' ? parseLetter(title) : null;
+        final parsed = parseLetter(title);
         final fileId = '${n['fileId']}';
         // A protocol message ID must match its server file ID.
-        final valid = parsed != null && parsed.id == fileId ? parsed : null;
+        final expectedId = parsed == null
+            ? null
+            : type == '12'
+            ? NativeNote.fileId(parsed.id)
+            : parsed.id;
+        final valid = parsed != null && expectedId == fileId ? parsed : null;
         final id = valid?.id ?? 'note:$fileId';
         remoteIds.add(id);
         final version = sha256
@@ -99,6 +123,9 @@ class SyncEngine {
         final old = await store.get(id);
         if (old?.version == version && old?.status == 'synced') continue;
         final images = type == '12' ? await api.previews(fileId) : <String>[];
+        if (valid != null && type == '12' && images.isEmpty) {
+          throw const ApiFailure('笔记已登记，页面资源待核对');
+        }
         final time =
             DateTime.tryParse('${n['createTime']}')?.millisecondsSinceEpoch ??
             DateTime.now().millisecondsSinceEpoch;
@@ -122,7 +149,11 @@ class SyncEngine {
       )) {
         if (isActive?.call() == false) return SyncResult(incoming, '同步已停止');
         if (remoteIds.contains(m.id)) continue;
-        if (notes.any((n) => '${n['fileId']}' == m.id)) {
+        if (notes.any(
+          (n) =>
+              '${n['fileId']}' == m.id ||
+              '${n['fileId']}' == NativeNote.fileId(m.id),
+        )) {
           await store.put(
             Message(
               id: m.id,
@@ -144,22 +175,26 @@ class SyncEngine {
             status: 'uncertain',
           ),
         );
-        await api.addFolder(m.id, folder, letterTitle(m.role, m.id, m.text));
+        await api.addNativeNote(m, folder, checkpoint: checkpoint);
         final verify = await api.allNotes();
         final matches = verify.where(
           (n) =>
-              '${n['fileId']}' == m.id &&
+              '${n['fileId']}' == NativeNote.fileId(m.id) &&
+              '${n['type']}' == '12' &&
               '${n['parentId']}' == folder &&
               n['fileName'] == letterTitle(m.role, m.id, m.text),
         );
         if (matches.length != 1) throw const ApiFailure('发送结果待核对，暂未确认服务器保存');
         final n = matches.first;
+        final images = await api.previews(NativeNote.fileId(m.id));
+        if (images.isEmpty) throw const ApiFailure('笔记已登记，页面资源待核对');
         await store.ingest(
           Message(
             id: m.id,
             role: m.role,
             text: m.text,
             time: m.time,
+            images: images,
             version: sha256
                 .convert(
                   utf8.encode(
@@ -172,7 +207,7 @@ class SyncEngine {
         );
       }
       await store.set('lastSync', DateTime.now().toIso8601String());
-      await store.set('notesStatus', '云笔记已同步 · 短笺目录模式');
+      await store.set('notesStatus', '云笔记已同步 · 原生图片笔记');
       await store.set('failures', '0');
       await store.set('nextSync', '0');
       if (checkColumns) {
@@ -197,7 +232,11 @@ class SyncEngine {
         '${DateTime.now().millisecondsSinceEpoch + delay * 1000}',
       );
       await store.set('notesStatus', safeError(e));
-      return SyncResult(incoming, safeError(e));
+      return SyncResult(
+        incoming,
+        safeError(e),
+        requiresLogin: e is LoginRequired,
+      );
     } finally {
       api.close();
       await store.unlock(lease);

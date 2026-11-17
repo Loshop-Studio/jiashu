@@ -35,6 +35,10 @@ class ApiFailure implements Exception {
   String toString() => message;
 }
 
+class LoginRequired extends ApiFailure {
+  const LoginRequired(super.message) : super(auth: true);
+}
+
 dynamic unwrap(int status, dynamic envelope, {NotesCodec? codec}) {
   if (status == 401 || status == 403) {
     throw ApiFailure(status == 401 ? '登录已失效，请重新登录' : '该通路拒绝访问', auth: true);
@@ -70,7 +74,7 @@ String principalFromToken(String token) {
   }
 }
 
-/// Directory titles remain readable in the unmodified student app.
+/// Titles remain readable in the unmodified student app (legacy folders and notes).
 /// The UUID provides cross-device idempotence; role labels are conventions only.
 String letterTitle(String role, String id, String body) {
   if (!['dad', 'mom'].contains(role) ||
