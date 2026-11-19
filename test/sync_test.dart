@@ -53,12 +53,16 @@ void main() {
     time: 1,
     version: version,
     contentVersion: version,
+    bodyDigest: version,
   );
   test('Baseline is silent; changed child messages alert once', () async {
     expect(await store.ingest(child('v1'), baseline: true), false);
     expect(await store.ingest(child('v1'), baseline: false), false);
     expect(await store.ingest(child('v2'), baseline: false), true);
-    expect((await store.get('a'))!.unread, true);
+    expect(
+      (await store.messages()).singleWhere((m) => m.isUpdate).unread,
+      true,
+    );
     expect(await store.ingest(child('v2'), baseline: false), false);
     await store.markRead();
     expect((await store.get('a'))!.unread, false);

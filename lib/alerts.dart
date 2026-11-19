@@ -48,8 +48,8 @@ class Alerts {
     if (count <= 0) return;
     await plugin.show(
       100,
-      '孩子有新家书',
-      '$count 条新消息，点击查看',
+      '家书有新消息',
+      '$count 条新消息或笔记更新，点击查看',
       const NotificationDetails(
         android: AndroidNotificationDetails(
           'letters',

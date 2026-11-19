@@ -30,10 +30,10 @@ void main() {
     await Vault.save(s, password: 'runtime-fixture-password', allowHttp: true);
     expect((await Vault.read())!.account, s.account);
     expect((await Vault.readLogin())!.password, 'runtime-fixture-password');
-    // Seed a real version-1 Android database; Store.open must migrate it in place.
+    // Seed a version-2 database, as shipped in 0.3.0; preserve it during upgrade.
     final legacy = await openDatabase(
       p.join(await getDatabasesPath(), 'jiashu.db'),
-      version: 1,
+      version: 2,
       onCreate: (db, _) async {
         await db.execute(
           'CREATE TABLE messages(account TEXT,id TEXT,role TEXT,body TEXT,time INTEGER,status TEXT,source TEXT,version TEXT,unread INTEGER,images TEXT,PRIMARY KEY(account,id))',
@@ -41,6 +41,17 @@ void main() {
         await db.execute(
           'CREATE TABLE settings(account TEXT,k TEXT,v TEXT,PRIMARY KEY(account,k))',
         );
+        for (final column in [
+          "kind TEXT NOT NULL DEFAULT 'note'",
+          "remoteId TEXT NOT NULL DEFAULT ''",
+          "topicId TEXT NOT NULL DEFAULT ''",
+          "contentVersion TEXT NOT NULL DEFAULT ''",
+          'resourceCheckedAt INTEGER NOT NULL DEFAULT 0',
+          'deleted INTEGER NOT NULL DEFAULT 0',
+          'edited INTEGER NOT NULL DEFAULT 0',
+        ]) {
+          await db.execute('ALTER TABLE messages ADD COLUMN $column');
+        }
       },
     );
     await legacy.insert('messages', {
@@ -140,6 +151,9 @@ void main() {
         role: 'dad',
         text: '辛苦啦，记得休息，晚上聊。',
         topicId: 'topic-a',
+        remoteId: 'fixture-remote-dad',
+        bodyDigest: 'before-writing',
+        contentVersion: 'before-writing',
         time: DateTime.now().millisecondsSinceEpoch,
       ),
     );
@@ -169,7 +183,36 @@ void main() {
     );
     await tester.enterText(find.byType(TextField), '');
     FocusManager.instance.primaryFocus?.unfocus();
+    expect(
+      await store.ingest(
+        Message(
+          id: 'fixture-dad',
+          role: 'dad',
+          text: '辛苦啦，记得休息，晚上聊。',
+          time: 10,
+          topicId: 'topic-a',
+          remoteId: 'fixture-remote-dad',
+          bodyDigest: 'continued-writing',
+          contentVersion: 'continued-writing',
+        ),
+        baseline: false,
+      ),
+      true,
+    );
+    FlutterBackgroundService().invoke('updated', {
+      'account': s.account,
+      'incoming': 1,
+    });
+    // Manual refresh also reloads local unread events even with the fixture offline.
+    await tester.tap(find.byIcon(Icons.sync));
     await tester.pump(const Duration(seconds: 1));
+    expect(find.text('4 条未读家书'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('笔记有更新：辛苦啦，记得休息，晚上聊。'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.text('下方为笔记最新页面；修改者无法区分'), findsOneWidget);
     expect(tester.takeException(), isNull);
     await binding.convertFlutterSurfaceToImage();
     await tester.pump();
@@ -181,6 +224,7 @@ void main() {
     await Alerts.incoming(1);
     final active = await Alerts.plugin.getActiveNotifications();
     expect(active.any((n) => n.id == 100), true);
+    expect(active.singleWhere((n) => n.id == 100).title, '家书有新消息');
     await Alerts.authentication(
       s,
       store,

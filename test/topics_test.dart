@@ -109,8 +109,8 @@ void main() {
     await store.set('folder', 'root');
   });
   tearDown(() => db.close());
-  Future<Message> remote(String id) async =>
-      (await store.messages()).singleWhere((m) => m.remoteId == id);
+  Future<Message> remote(String id) async => (await store.messages())
+      .singleWhere((m) => m.remoteId == id && !m.isUpdate);
 
   test(
     'Folders open topics; all direct notes are independent sibling messages with their own author',
@@ -140,7 +140,7 @@ void main() {
   );
 
   test(
-    'New nested note alerts once; move is silent; resource-only edit updates the existing message',
+    'New note alerts once; move is silent; resource edit appends one update event',
     () async {
       server.records.addAll([
         node('a', 'root', 'A', topic: true),
@@ -169,7 +169,7 @@ void main() {
       expect((await engine.run()).incoming, 0);
       expect(
         (await store.messages()).where((m) => m.remoteId == 'reply'),
-        hasLength(1),
+        hasLength(2),
       );
     },
   );
@@ -271,6 +271,71 @@ void main() {
       await engine.run();
       expect((await store.get(draft))!.status, 'conflict');
       expect(server.noteWrites, 0);
+    },
+  );
+
+  test(
+    'Parent note continuation appends unread updates without duplicates or false authorship',
+    () async {
+      await engine.run();
+      final id = await engine.enqueue('请在这里续写');
+      expect((await engine.run()).incoming, 0);
+      final fid = NativeNote.fileId(id);
+      final original = await remote(fid);
+      server.hashes[fid] = 'reply-v2';
+      server.records.last['version'] = 2;
+      expect((await engine.run()).incoming, 1);
+      var events = (await store.messages()).where((m) => m.isUpdate).toList();
+      expect(events, hasLength(1));
+      expect(events.single.unread, true);
+      expect(events.single.role, 'update');
+      expect(events.single.remoteId, fid);
+      expect(events.single.topicId, original.topicId);
+      expect((await remote(fid)).role, 'dad');
+      expect((await remote(fid)).id, original.id);
+      expect((await remote(fid)).time, original.time);
+      await store.markRead(topicId: '');
+      expect((await engine.run()).incoming, 0);
+      expect((await store.get(events.single.id))!.unread, false);
+      // Rename with unchanged resource content is not a continuation.
+      server.records.last['fileName'] = letterTitle('dad', id, '改个标题');
+      server.records.last['version'] = 3;
+      expect((await engine.run()).incoming, 0);
+      // Editing back to an earlier body is still a new observed change.
+      server.hashes[fid] = 'v1';
+      server.records.last['version'] = 4;
+      expect((await engine.run()).incoming, 1);
+      events = (await store.messages()).where((m) => m.isUpdate).toList();
+      expect(events, hasLength(2));
+      expect(events.where((m) => m.unread), hasLength(1));
+      expect((await engine.run()).incoming, 0);
+    },
+  );
+
+  test(
+    'Upgrade establishes body baseline silently, then detects a resource-only continuation',
+    () async {
+      server.records.add(node('legacy', 'root', '旧笔记'));
+      await engine.run();
+      await db.update(
+        'messages',
+        {'bodyDigest': '', 'resourceCheckedAt': 0},
+        where: 'remoteId=?',
+        whereArgs: ['legacy'],
+      );
+      server.hashes['legacy'] = 'first-seen-after-upgrade';
+      expect((await engine.run()).incoming, 0);
+      expect((await store.messages()).where((m) => m.isUpdate), isEmpty);
+      server.hashes['legacy'] = 'new-writing';
+      await db.update(
+        'messages',
+        {'resourceCheckedAt': DateTime.now().millisecondsSinceEpoch - 61000},
+        where: 'remoteId=?',
+        whereArgs: ['legacy'],
+      );
+      expect((await engine.run()).incoming, 1);
+      expect((await store.messages()).where((m) => m.isUpdate), hasLength(1));
+      expect((await engine.run()).incoming, 0);
     },
   );
 

@@ -373,6 +373,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       if (old[m.id] != null && old[m.id]!.contentVersion != m.contentVersion) {
         for (final url in m.images) {
           await NetworkImage(url).evict();
+          // Image.network(cacheWidth: 800) uses a separate ResizeImage cache key.
+          await ResizeImage.resizeIfNeeded(800, null, NetworkImage(url)).evict();
         }
       }
     }
@@ -418,7 +420,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     HapticFeedback.mediumImpact();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('孩子发来了 $count 条新家书'),
+        content: Text('收到 $count 条新消息或笔记更新'),
         duration: const Duration(seconds: 6),
       ),
     );
@@ -662,7 +664,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
               ),
               const SizedBox(height: 10),
               const Text(
-                '1. 打开中育云笔记并同步，进入「家书」。\n2. 文件夹就是话题，文件夹名称也能表达消息。\n3. 进入想聊的话题，新建笔记写回复，保存并同步。\n4. 同一文件夹里的每条笔记都是独立发言，不用为每次回复新建文件夹。\n5. 想另开分支时，新建子文件夹，并在里面继续写笔记。\n\n不要改写别人的笔记来回复。家书根目录的旧笔记也会保留。',
+                '1. 打开中育云笔记并同步，进入「家书」。\n2. 文件夹就是话题，文件夹名称也能表达消息。\n3. 进入想聊的话题，新建笔记写回复，保存并同步。\n4. 同一文件夹里的每条笔记都是独立发言，不用为每次回复新建文件夹。\n5. 想另开分支时，新建子文件夹，并在里面继续写笔记。\n\n也可以直接在原笔记续写，保存并同步。家书会新增一条“笔记有更新”未读消息；因共用账号，无法区分修改者。家书根目录的旧笔记也会保留。',
                 style: TextStyle(height: 1.7, color: ink),
               ),
               const SizedBox(height: 16),
@@ -963,8 +965,16 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   }
 
   Widget bubble(Message m) {
+    final original = m.isUpdate
+        ? messages
+              .where((n) => !n.isUpdate && n.remoteId == m.remoteId)
+              .firstOrNull
+        : null;
+    final page = original ?? m;
     final mine = m.role == session.role, child = m.role == 'child';
-    final name = child
+    final name = m.isUpdate
+        ? '笔记更新'
+        : child
         ? '孩子'
         : m.role == 'dad'
         ? '爸爸'
@@ -1016,7 +1026,15 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                       height: 1.6,
                     ),
                   ),
-                  for (final image in m.images)
+                  if (m.isUpdate)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 8),
+                      child: Text(
+                        '下方为笔记最新页面；修改者无法区分',
+                        style: TextStyle(fontSize: 12),
+                      ),
+                    ),
+                  for (final image in page.images)
                     Padding(
                       padding: const EdgeInsets.only(top: 10),
                       child: InkWell(
@@ -1031,7 +1049,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                   child: Image.network(
                                     image,
                                     key: ValueKey(
-                                      '${m.id}:${m.contentVersion}:$image',
+                                      '${m.id}:${page.contentVersion}:$image',
                                     ),
                                     errorBuilder: (_, _, _) =>
                                         const Text('图片加载失败，请检查网络'),
@@ -1043,7 +1061,9 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                         ),
                         child: Image.network(
                           image,
-                          key: ValueKey('${m.id}:${m.contentVersion}:$image'),
+                          key: ValueKey(
+                            '${m.id}:${page.contentVersion}:$image',
+                          ),
                           cacheWidth: 800,
                           loadingBuilder: (context, child, loading) =>
                               loading == null

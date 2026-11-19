@@ -116,7 +116,9 @@ class SyncEngine {
       final baseline = await store.setting('treeBaseline') != '1';
       final previous = await store.messages();
       final byRemote = {
-        for (final m in previous.where((m) => m.remoteId.isNotEmpty))
+        for (final m in previous.where(
+          (m) => m.remoteId.isNotEmpty && !m.isUpdate,
+        ))
           m.remoteId: m,
       };
       var warnings = tree.excluded, periodicBudget = 20;
@@ -153,18 +155,20 @@ class SyncEngine {
         final version = digest('$title|${n['version']}|${n['updateTime']}');
         var images = old?.images ?? <String>[];
         var content = topic ? digest(title) : old?.contentVersion ?? '';
+        var bodyDigest = old?.bodyDigest ?? '';
         var checked = old?.resourceCheckedAt ?? 0;
         var resourceFailed = false;
         final changed =
             old == null || old.version != version || content.isEmpty;
         if (!topic &&
-            (changed || (now - checked >= 300000 && periodicBudget > 0))) {
+            (changed || (now - checked >= 60000 && periodicBudget > 0))) {
           if (!changed) periodicBudget--;
           try {
             final result = await api.noteContent(fileId);
             if (result.images.isEmpty) throw const ApiFailure('笔记页面尚未同步');
             images = result.images;
             content = digest('$title|${result.digest}');
+            bodyDigest = result.digest;
             checked = now;
           } on LoginRequired {
             rethrow;
@@ -191,6 +195,7 @@ class SyncEngine {
             topicId: '${n['parentId']}' == folder ? '' : '${n['parentId']}',
             version: resourceFailed ? old?.version ?? '' : version,
             contentVersion: content,
+            bodyDigest: bodyDigest,
             resourceCheckedAt: checked,
             images: images,
             status: pending ? 'uncertain' : 'synced',
@@ -283,6 +288,7 @@ class SyncEngine {
               topicId: m.topicId,
               images: result?.images ?? [],
               resourceCheckedAt: now,
+              bodyDigest: result?.digest ?? '',
               version: digest('$title|${n['version']}|${n['updateTime']}'),
               contentVersion: digest(
                 m.isTopic ? title : '$title|${result!.digest}',

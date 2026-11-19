@@ -125,7 +125,7 @@ class Vault {
 
 class Message {
   final String id, role, text, status, source, version;
-  final String kind, remoteId, topicId, contentVersion;
+  final String kind, remoteId, topicId, contentVersion, bodyDigest;
   final int time, resourceCheckedAt;
   final bool unread, deleted, edited;
   final List<String> images;
@@ -143,11 +143,13 @@ class Message {
     this.remoteId = '',
     this.topicId = '',
     this.contentVersion = '',
+    this.bodyDigest = '',
     this.resourceCheckedAt = 0,
     this.deleted = false,
     this.edited = false,
   });
   bool get isTopic => kind == 'topic';
+  bool get isUpdate => kind == 'update';
   Message withStatus(String value) => Message(
     id: id,
     role: role,
@@ -162,6 +164,7 @@ class Message {
     remoteId: remoteId,
     topicId: topicId,
     contentVersion: contentVersion,
+    bodyDigest: bodyDigest,
     resourceCheckedAt: resourceCheckedAt,
     deleted: deleted,
     edited: edited,
@@ -181,6 +184,7 @@ class Message {
     'remoteId': remoteId,
     'topicId': topicId,
     'contentVersion': contentVersion,
+    'bodyDigest': bodyDigest,
     'resourceCheckedAt': resourceCheckedAt,
     'deleted': deleted ? 1 : 0,
     'edited': edited ? 1 : 0,
@@ -199,6 +203,7 @@ class Message {
     remoteId: r['remoteId'] as String? ?? '',
     topicId: r['topicId'] as String? ?? '',
     contentVersion: r['contentVersion'] as String? ?? '',
+    bodyDigest: r['bodyDigest'] as String? ?? '',
     resourceCheckedAt: r['resourceCheckedAt'] as int? ?? 0,
     deleted: r['deleted'] == 1,
     edited: r['edited'] == 1,
@@ -212,7 +217,7 @@ class Store {
   static Future<Store> open(String account) async {
     final db = await openDatabase(
       p.join(await getDatabasesPath(), 'jiashu.db'),
-      version: 2,
+      version: 3,
       onCreate: (db, v) async {
         await db.execute(
           'CREATE TABLE messages(account TEXT,id TEXT,role TEXT,body TEXT,time INTEGER,status TEXT,source TEXT,version TEXT,unread INTEGER,images TEXT,PRIMARY KEY(account,id))',
@@ -224,6 +229,7 @@ class Store {
       },
       onUpgrade: (db, old, version) async {
         if (old < 2) await upgradeTopics(db);
+        if (old == 2) await upgradeRevisions(db);
       },
     );
     return Store(db, account);
@@ -244,7 +250,12 @@ class Store {
     await db.execute(
       'CREATE INDEX messages_topic ON messages(account,topicId)',
     );
+    await upgradeRevisions(db);
   }
+
+  static Future<void> upgradeRevisions(DatabaseExecutor db) => db.execute(
+    "ALTER TABLE messages ADD COLUMN bodyDigest TEXT NOT NULL DEFAULT ''",
+  );
 
   Future<List<Message>> messages() async => (await db.query(
     'messages',
@@ -282,11 +293,19 @@ class Store {
             old.contentVersion.isNotEmpty &&
             m.contentVersion.isNotEmpty &&
             old.contentVersion != m.contentVersion;
+        final revision =
+            !baseline &&
+            !m.deleted &&
+            m.kind == 'note' &&
+            old?.status == 'synced' &&
+            old!.bodyDigest.isNotEmpty &&
+            m.bodyDigest.isNotEmpty &&
+            old.bodyDigest != m.bodyDigest;
         final notify =
             m.role == 'child' &&
             !baseline &&
             !m.deleted &&
-            (old == null || changed);
+            (old == null || (changed && m.isTopic));
         final row = m.row(account);
         row['unread'] = notify || old?.unread == true ? 1 : 0;
         row['edited'] = changed || old?.edited == true ? 1 : 0;
@@ -296,7 +315,24 @@ class Store {
           row,
           conflictAlgorithm: ConflictAlgorithm.replace,
         );
-        return notify;
+        if (revision) {
+          await tx.insert(
+            'messages',
+            Message(
+              id: 'update:${const Uuid().v4()}',
+              role: 'update',
+              text: '笔记有更新：${m.text}',
+              time: DateTime.now().millisecondsSinceEpoch,
+              kind: 'update',
+              remoteId: m.remoteId,
+              topicId: m.topicId,
+              contentVersion: m.contentVersion,
+              bodyDigest: m.bodyDigest,
+              unread: true,
+            ).row(account),
+          );
+        }
+        return notify || revision;
       });
   Future<void> markRead({String? topicId, String? topicNodeId}) async {
     await db.update(

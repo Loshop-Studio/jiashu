@@ -86,7 +86,7 @@ class NativeNote {
       1810,
       34,
     );
-    text('回复请在本笔记所在的话题目录新建笔记，保存并同步。', 1930, 34);
+    text('可在本笔记续写，或在同一话题新建笔记；保存并同步。', 1930, 34);
     final picture = recorder.endRecording();
     final image = await picture.toImage(1920, 2184);
     try {
