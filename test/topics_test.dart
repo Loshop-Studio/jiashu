@@ -34,8 +34,9 @@ class TopicServer extends SchoolApi {
   bool loseFolderResponse = false;
   TopicServer(super.session);
   @override
-  Future<List<Map<String, dynamic>>> allNotes() async =>
-      records.map((e) => Map<String, dynamic>.from(e)).toList();
+  Future<List<Map<String, dynamic>>> allNotes({
+    bool includeRecycled = false,
+  }) async => records.map((e) => Map<String, dynamic>.from(e)).toList();
   @override
   Future<void> addFolder(String id, String parent, String title) async {
     folderWrites++;
@@ -111,6 +112,193 @@ void main() {
   tearDown(() => db.close());
   Future<Message> remote(String id) async => (await store.messages())
       .singleWhere((m) => m.remoteId == id && !m.isUpdate);
+
+  test(
+    'Local deletion hides source and revisions across sync without changing server',
+    () async {
+      server.records.add(node('child-note', 'root', '孩子的一条消息'));
+      await engine.run();
+      server.hashes['child-note'] = 'v2';
+      server.records.last['version'] = 2;
+      expect((await engine.run()).incoming, 1);
+      final source = await remote('child-note');
+      expect((await store.visibleMessages()).length, 2);
+      expect(await store.hideMessage(source.id), MessageDeleteResult.deleted);
+      expect(await store.visibleMessages(), isEmpty);
+      expect((await store.messages()).every((m) => !m.unread), true);
+      final reopened = Store(db, session.account);
+      expect(await reopened.visibleMessages(), isEmpty);
+      server.reads.clear();
+      server.hashes['child-note'] = 'v3';
+      server.records.last['version'] = 3;
+      expect((await engine.run()).incoming, 0);
+      expect(server.reads, isEmpty);
+      expect(await store.visibleMessages(), isEmpty);
+      expect(server.records.any((n) => n['fileId'] == 'child-note'), true);
+      expect(server.noteWrites, 0);
+      final other = Store(db, 'another-account');
+      await other.put(source);
+      expect((await other.visibleMessages()).single.text, source.text);
+    },
+  );
+
+  test(
+    'Deleting only an update leaves its note and permits future updates',
+    () async {
+      server.records.add(node('child-note', 'root', '可继续回复'));
+      await engine.run();
+      server.hashes['child-note'] = 'v2';
+      server.records.last['version'] = 2;
+      await engine.run();
+      final update = (await store.messages()).singleWhere((m) => m.isUpdate);
+      expect(await store.hideMessage(update.id), MessageDeleteResult.deleted);
+      expect((await store.visibleMessages()).single.isUpdate, false);
+      server.hashes['child-note'] = 'v3';
+      server.records.last['version'] = 3;
+      expect((await engine.run()).incoming, 1);
+      final visible = await store.visibleMessages();
+      expect(visible.length, 2);
+      expect(visible.singleWhere((m) => m.isUpdate).id, isNot(update.id));
+      expect((await engine.run()).incoming, 0);
+    },
+  );
+
+  test('Deleting queued or uncertain messages cancels further sends', () async {
+    final first = await engine.enqueue('还没发出');
+    final second = await engine.enqueue('发送结果待核对');
+    await store.put((await store.get(second))!.withStatus('uncertain'));
+    for (final id in [first, second]) {
+      expect(await store.hideMessage(id), MessageDeleteResult.deleted);
+      expect((await store.get(id))!.status, 'cancelled');
+    }
+    await engine.run();
+    expect(server.noteWrites, 0);
+    expect(await store.visibleMessages(), isEmpty);
+    // A previously lost response may arrive later; retain its server object,
+    // but never resurrect the deleted local conversation entry.
+    final old = (await store.get(second))!;
+    server.records.add(
+      node(second, 'root', letterTitle(old.role, old.id, old.text)),
+    );
+    await engine.run();
+    expect(await store.visibleMessages(), isEmpty);
+    expect(server.noteWrites, 0);
+  });
+
+  test('Deletion respects sync lease and supports topics', () async {
+    server.records.add(node('topic', 'root', '话题', topic: true));
+    server.records.add(node('child-note', 'topic', '保留消息'));
+    await engine.run();
+    final source = await remote('child-note');
+    expect(await store.lock('background-fixture'), true);
+    expect(await store.hideMessage(source.id), MessageDeleteResult.busy);
+    expect((await store.visibleMessages()).length, 2);
+    await store.unlock('background-fixture');
+    expect(await store.hideMessage('missing'), MessageDeleteResult.notFound);
+    expect(await store.hideMessage(source.id), MessageDeleteResult.deleted);
+    expect((await store.visibleMessages()).single.isTopic, true);
+    expect(
+      await store.hideMessage((await remote('topic')).id),
+      MessageDeleteResult.deleted,
+    );
+    expect(await store.visibleMessages(), isEmpty);
+  });
+
+  test(
+    'Deleting a topic hides nested content and future descendants without touching siblings',
+    () async {
+      server.records.addAll([
+        node('topic', 'root', '待删除话题', topic: true),
+        node('branch', 'topic', '子目录', topic: true),
+        node('reply', 'branch', '子目录回复'),
+        node('sibling', 'root', '保留话题', topic: true),
+        node('keep', 'sibling', '保留消息'),
+      ]);
+      await engine.run();
+      server.hashes['reply'] = 'edited';
+      server.records.singleWhere((n) => n['fileId'] == 'reply')['version'] = 2;
+      await engine.run();
+      final pendingTopic = await engine.enqueue(
+        '待发子目录',
+        topicId: 'branch',
+        topic: true,
+      );
+      final pendingReply = await engine.enqueue('待发回复', topicId: pendingTopic);
+      expect(
+        await store.hideMessage((await remote('topic')).id),
+        MessageDeleteResult.deleted,
+      );
+      expect((await store.get(pendingTopic))!.status, 'cancelled');
+      expect((await store.get(pendingReply))!.status, 'cancelled');
+      expect((await store.messages()).where((m) => m.unread), isEmpty);
+      expect((await store.visibleMessages()).map((m) => m.remoteId).toSet(), {
+        'sibling',
+        'keep',
+      });
+      server.records.addAll([
+        node('new-branch', 'branch', '后来新增的目录', topic: true),
+        node('new-reply', 'new-branch', '后来新增的消息'),
+      ]);
+      server.reads.clear();
+      expect((await engine.run()).incoming, 0);
+      expect(server.reads, isNot(contains('new-reply')));
+      expect(
+        (await Store(
+          db,
+          session.account,
+        ).visibleMessages()).map((m) => m.remoteId).toSet(),
+        {'sibling', 'keep'},
+      );
+      expect(server.records, hasLength(8)); // All server objects remain.
+      expect(server.folderWrites, 0);
+      expect(server.noteWrites, 0);
+      // Moving a previously hidden descendant outside does not resurrect it.
+      server.records.singleWhere((n) => n['fileId'] == 'reply')['parentId'] =
+          'sibling';
+      await engine.run();
+      expect(
+        (await store.visibleMessages()).any((m) => m.remoteId == 'reply'),
+        false,
+      );
+    },
+  );
+
+  test('Deleting a queued topic cancels its whole local subtree', () async {
+    final root = await engine.enqueue('还没上传的话题', topic: true);
+    final branch = await engine.enqueue('分支', topicId: root, topic: true);
+    final note = await engine.enqueue('待发内容', topicId: branch);
+    expect(await store.hideMessage(root), MessageDeleteResult.deleted);
+    await engine.run();
+    for (final id in [root, branch, note]) {
+      expect((await store.get(id))!.status, 'cancelled');
+    }
+    expect(await store.visibleMessages(), isEmpty);
+    expect(server.folderWrites, 0);
+    expect(server.noteWrites, 0);
+  });
+
+  test(
+    'Distinct legacy and modern objects with the same title retain separate histories',
+    () async {
+      const id = '0123456789abcdef0123456789abcdef';
+      final legacy = NativeNote.legacyFileId(id);
+      final title = letterTitle('mom', id, '不同远端笔记');
+      server.records.addAll([
+        node(legacy, 'root', title),
+        node(id, 'root', title),
+      ]);
+      server.hashes[legacy] = 'old-content';
+      server.hashes[id] = 'new-content';
+      await engine.run();
+      expect((await store.messages()).length, 2);
+      expect((await remote(legacy)).bodyDigest, 'old-content');
+      expect((await remote(id)).bodyDigest, 'new-content');
+      await engine.run();
+      expect((await store.messages()).length, 2);
+      expect((await store.messages()).every((m) => m.role == 'mom'), true);
+      expect(server.noteWrites, 0);
+    },
+  );
 
   test(
     'Folders open topics; all direct notes are independent sibling messages with their own author',

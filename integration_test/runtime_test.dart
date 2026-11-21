@@ -220,6 +220,100 @@ void main() {
     await File(
       '/data/user/0/cn.jiashu.jiashu/cache/chat-runtime.png',
     ).writeAsBytes(screenshot);
+    // Exercise the actual message menu and confirmation on Android.
+    final update = (await store.messages()).singleWhere((m) => m.isUpdate);
+    final updateMenu = find.byKey(ValueKey('message-menu:${update.id}'));
+    Future<void> openMessageMenu(Finder menu) async {
+      // Dialog focus restoration can scroll the composer into view. Start from
+      // a settled list layout and bring the actual button into its viewport.
+      tester
+          .widget<ListView>(find.byType(ListView).first)
+          .controller!
+          .jumpTo(0);
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        menu,
+        120,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      await Scrollable.ensureVisible(tester.element(menu), alignment: .5);
+      await tester.pumpAndSettle();
+      await tester.tap(menu);
+      await tester.pumpAndSettle();
+    }
+
+    await openMessageMenu(updateMenu);
+    await tester.tap(find.text('删除消息'));
+    await tester.pumpAndSettle();
+    expect(find.text('删除这条更新提醒？'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect((await store.visibleMessages()).any((m) => m.id == update.id), true);
+    await openMessageMenu(updateMenu);
+    await tester.tap(find.text('删除消息'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('删除'));
+    await tester.pumpAndSettle();
+    expect(find.text('笔记有更新：辛苦啦，记得休息，晚上聊。'), findsNothing);
+    expect(
+      (await store.visibleMessages()).any((m) => m.id == 'fixture-dad'),
+      true,
+    );
+    final parentMenu = find.byKey(const ValueKey('message-menu:fixture-dad'));
+    await openMessageMenu(parentMenu);
+    await tester.tap(find.text('删除消息'));
+    await tester.pumpAndSettle();
+    expect(find.text('删除这条消息？'), findsOneWidget);
+    await tester.tap(find.text('删除'));
+    await tester.pumpAndSettle();
+    expect(find.text('辛苦啦，记得休息，晚上聊。'), findsNothing);
+    expect(
+      (await store.visibleMessages()).any(
+        (m) => m.remoteId == 'fixture-remote-dad',
+      ),
+      false,
+    );
+    expect(
+      await store.get('fixture-dad'),
+      isNotNull,
+    ); // Identity tombstone retained.
+    expect(
+      await store.ingest(
+        Message(
+          id: 'fixture-dad',
+          role: 'dad',
+          text: '隐藏笔记的新内容',
+          time: 20,
+          topicId: 'topic-a',
+          remoteId: 'fixture-remote-dad',
+          bodyDigest: 'after-deletion',
+          contentVersion: 'after-deletion',
+        ),
+        baseline: false,
+      ),
+      false,
+    );
+    // Folder menu cancellation leaves the subtree; deleting the current
+    // folder then returns to its surviving parent and keeps unrelated history.
+    await openMessageMenu(find.byKey(const ValueKey('topic-menu:topic-b')));
+    await tester.tap(find.text('删除目录'));
+    await tester.pumpAndSettle();
+    expect(find.text('删除这个目录？'), findsOneWidget);
+    expect(find.textContaining('全部子目录'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect((await store.visibleMessages()).any((m) => m.id == 'topic-b'), true);
+    await tester.tap(find.byKey(const ValueKey('current-topic-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('删除当前目录'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('删除'));
+    await tester.pumpAndSettle();
+    expect(find.text('话题与日常消息'), findsOneWidget);
+    expect(find.text('今天的校园生活'), findsNothing);
+    expect((await store.visibleMessages()).single.id, 'old-history');
+    expect((await store.messages()).where((m) => m.unread), isEmpty);
     await Alerts.permission();
     await Alerts.incoming(1);
     final active = await Alerts.plugin.getActiveNotifications();

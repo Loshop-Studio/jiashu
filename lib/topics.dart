@@ -6,7 +6,11 @@ class NoteTree {
   final Map<String, Map<String, dynamic>> nodes = {};
   final Set<String> folders = {};
   int excluded = 0;
-  NoteTree(List<Map<String, dynamic>> records, this.root) {
+  NoteTree(
+    List<Map<String, dynamic>> records,
+    this.root, {
+    Set<String> hiddenFolders = const {},
+  }) {
     final counts = <String, int>{};
     for (final n in records) {
       final id = '${n['fileId']}';
@@ -27,6 +31,9 @@ class NoteTree {
       for (final n in children[parent] ?? <Map<String, dynamic>>[]) {
         final id = '${n['fileId']}', type = '${n['type']}';
         if (id == root || nodes.containsKey(id)) continue;
+        // Do not traverse locally deleted topics, including new descendants
+        // that the student creates after this installation hid the folder.
+        if (hiddenFolders.contains(id)) continue;
         if (n['isRecycleBin'] == true ||
             n['isRecycleBin'] == 1 ||
             n['shared'] == true ||

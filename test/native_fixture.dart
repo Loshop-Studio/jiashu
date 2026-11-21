@@ -26,6 +26,8 @@ class NativeFixture {
   final order = <String>[];
   int registrations = 0, tokens = 0;
   bool loseFinalResponse = false, failOneUpload = false;
+  bool losePublicationResponse = false, rejectPublication = false;
+  void Function()? beforeNoteRead;
   SchoolApi api(Session session) => SchoolApi(
     session,
     pageRenderer: (_) async =>
@@ -104,6 +106,8 @@ class NativeFixture {
           );
         expect(objects.length, 9);
         for (final r in resources) {
+          expect(r['fileId'], matches(RegExp(r'^[a-f0-9]{32}$')));
+          expect(Uri.parse(r['ossImageUrl']).scheme, 'http');
           final bytes = objects[Uri.parse(r['ossImageUrl']).path];
           expect(bytes, isNotNull);
           expect(r['md5'], md5.convert(bytes!).toString().toUpperCase());
@@ -116,10 +120,18 @@ class NativeFixture {
         expect(resources.length, 9);
         final n = Map<String, dynamic>.from(codec.decode(request.body));
         expect(n['type'], '12');
-        notes.add(n..addAll({'version': 1, 'shared': false}));
+        expect(n['fileId'], matches(RegExp(r'^[a-f0-9]{32}$')));
+        expect(Uri.parse(n['fileUrl']).scheme, 'http');
+        final existing = notes.where((e) => e['fileId'] == n['fileId']);
+        final updating = existing.isNotEmpty;
+        if (updating && rejectPublication) return http.Response('{}', 403);
+        final version = updating ? (existing.single['version'] as int) + 1 : 0;
+        notes.removeWhere((e) => e['fileId'] == n['fileId']);
+        notes.add(n..addAll({'version': version, 'shared': false}));
         order.add('note');
-        if (loseFinalResponse) {
+        if (loseFinalResponse || (updating && losePublicationResponse)) {
           loseFinalResponse = false;
+          losePublicationResponse = false;
           throw http.ClientException('response lost');
         }
         return cloud(null);
@@ -128,6 +140,7 @@ class NativeFixture {
         return cloud({'userId': session.userId, 'resourceList': resources});
       }
       expect(request.url.path, '/CloudNotes/api/Notes/GetAll');
+      beforeNoteRead?.call();
       return cloud({'userId': session.userId, 'noteList': notes});
     }),
   );

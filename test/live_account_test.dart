@@ -126,6 +126,19 @@ void main() {
           NativeNote.fileId(first),
           NativeNote.fileId(second),
         ]) {
+          expect(id, matches(RegExp(r'^[a-f0-9]{32}$')));
+          expect(
+            Uri.parse(
+              '${after.singleWhere((n) => n['fileId'] == id)['fileUrl']}',
+            ).scheme,
+            'http',
+          );
+          expect(
+            int.parse(
+              '${after.singleWhere((n) => n['fileId'] == id)['version']}',
+            ),
+            greaterThanOrEqualTo(1),
+          );
           final d = await api.call(
             '/CloudNotes/api/Resources/GetByFileId?${NotesCodec().encode('fileId=$id')}',
             notes: true,
@@ -139,6 +152,7 @@ void main() {
               expect('${r['fileId']}', id);
               expect('${r['userId']}', s.userId);
               final uri = Uri.parse(r['ossImageUrl']);
+              expect(uri.scheme, 'http');
               NativeNote.endpoint(uri.replace(path: '').toString());
               final response = await download
                   .get(uri.replace(scheme: 'https'))

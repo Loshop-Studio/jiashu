@@ -152,7 +152,9 @@ class SchoolApi {
     throw const LoginRequired('请重新登录');
   }
 
-  Future<List<Map<String, dynamic>>> allNotes() async {
+  Future<List<Map<String, dynamic>>> allNotes({
+    bool includeRecycled = false,
+  }) async {
     final d = await call('/CloudNotes/api/Notes/GetAll', notes: true);
     if (d is! Map ||
         '${d['userId']}' != session.userId ||
@@ -161,7 +163,11 @@ class SchoolApi {
     }
     return (d['noteList'] as List)
         .map((e) => Map<String, dynamic>.from(e))
-        .where((e) => e['isRecycleBin'] != true && e['isRecycleBin'] != 1)
+        .where(
+          (e) =>
+              includeRecycled ||
+              (e['isRecycleBin'] != true && e['isRecycleBin'] != 1),
+        )
         .toList();
   }
 
@@ -181,6 +187,52 @@ class SchoolApi {
 
   Future<List<String>> previews(String id) async =>
       (await noteContent(id)).images;
+
+  /// First registration currently creates version 0. Tablet 1.13.6 only showed
+  /// our diagnostic note after an unchanged index update advanced it to 1.
+  /// Re-read before writing so retries cannot restore stale titles or parents.
+  Future<Map<String, dynamic>> publishNativeNote(
+    Map<String, dynamic> expected, {
+    Future<void> Function()? checkpoint,
+  }) async {
+    Map<String, dynamic> verify(List<Map<String, dynamic>> notes) {
+      final matches = notes.where((n) => n['fileId'] == expected['fileId']);
+      if (matches.length != 1) {
+        throw const ApiFailure('笔记已移走或删除，兼容登记已停止');
+      }
+      final n = matches.single;
+      if ('${n['type']}' != '12' ||
+          !(n['shared'] == false || n['shared'] == 0) ||
+          ['fileName', 'parentId', 'fileUrl'].any((k) => n[k] != expected[k])) {
+        throw const ApiFailure('笔记信息已变化，请重新同步后核对');
+      }
+      return n;
+    }
+
+    await checkpoint?.call();
+    var n = verify(await allNotes());
+    final version = int.tryParse('${n['version']}');
+    if (version != null && version >= 1) return n;
+    if (version != 0) throw const ApiFailure('笔记版本无法确认，兼容登记已停止');
+    await checkpoint?.call();
+    await call(
+      '/CloudNotes/api/Notes/AddOrUpdate',
+      body: {
+        'fileId': n['fileId'],
+        'fileName': n['fileName'],
+        'fileUrl': n['fileUrl'],
+        'parentId': n['parentId'],
+        'type': '12',
+      },
+      notes: true,
+    );
+    await checkpoint?.call();
+    n = verify(await allNotes());
+    if ((int.tryParse('${n['version']}') ?? 0) < 1) {
+      throw const ApiFailure('笔记兼容登记待确认，稍后自动核对');
+    }
+    return n;
+  }
 
   Future<({List<String> images, String digest})> noteContent(String id) async {
     final query = NotesCodec().encode('fileId=$id');
@@ -259,7 +311,11 @@ class SchoolApi {
       throw const ApiFailure('已跨过北京时间午夜，请稍后重试');
     }
     await plan.upload(client, sts, checkpoint: checkpoint);
-    final root = NativeNote.endpoint(sts['endpoint']);
+    // Match the successfully opened tablet probe's stored URL format.
+    // Actual uploads and app preview downloads still use verified HTTPS.
+    final root = NativeNote.endpoint(
+      sts['endpoint'],
+    ).replace(scheme: 'http', port: 80);
     await checkpoint?.call();
     await call(
       '/CloudNotes/api/Resources/AddOrUpdate',

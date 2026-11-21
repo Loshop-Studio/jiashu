@@ -22,7 +22,16 @@ class NativeNote {
     '$page/router.bin',
     '$page/snapshot.bin',
   ];
-  static String fileId(String id) =>
+  // 1.13.6 tablet probes: 32 hex IDs render both native and image notes.
+  // Keep the old mapping only for recognizing already registered history.
+  static String fileId(String id) {
+    if (!RegExp(r'^[a-f0-9]{32}$').hasMatch(id)) {
+      throw const FormatException('Invalid letter identity');
+    }
+    return id;
+  }
+
+  static String legacyFileId(String id) =>
       'h${BigInt.parse(id, radix: 16).toRadixString(36).padLeft(32, '0')}';
   static String chinaDay(DateTime instant) {
     final d = instant.toUtc().add(const Duration(hours: 8));

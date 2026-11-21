@@ -210,6 +210,8 @@ class Message {
   );
 }
 
+enum MessageDeleteResult { deleted, busy, notFound }
+
 class Store {
   final Database db;
   final String account;
@@ -272,6 +274,108 @@ class Store {
     return rows.isEmpty ? null : Message.fromRow(rows.first);
   }
 
+  // Account-scoped local tombstones live in the existing settings table so
+  // an upgrade preserves history without changing the database schema.
+  Future<Set<String>> hiddenMessages([DatabaseExecutor? executor]) async =>
+      (await (executor ?? db).query(
+        'settings',
+        columns: ['k'],
+        where: 'account=? AND k LIKE ?',
+        whereArgs: [account, 'hide:%'],
+      )).map((r) => r['k'] as String).toSet();
+
+  static bool isHidden(Message m, Set<String> keys) =>
+      keys.contains('hide:id:${m.id}') ||
+      (m.topicId.isNotEmpty && keys.contains('hide:topic:${m.topicId}')) ||
+      (m.remoteId.isNotEmpty && keys.contains('hide:remote:${m.remoteId}'));
+
+  Future<List<Message>> visibleMessages() async {
+    final keys = await hiddenMessages();
+    return (await messages()).where((m) => !isHidden(m, keys)).toList();
+  }
+
+  Future<MessageDeleteResult> hideMessage(String id) async {
+    final lease = 'delete:${const Uuid().v4()}';
+    if (!await lock(lease)) return MessageDeleteResult.busy;
+    try {
+      return await db.transaction((tx) async {
+        final rows = await tx.query(
+          'messages',
+          where: 'account=? AND id=?',
+          whereArgs: [account, id],
+        );
+        if (rows.isEmpty) return MessageDeleteResult.notFound;
+        final m = Message.fromRow(rows.single);
+        final all = (await tx.query(
+          'messages',
+          where: 'account=?',
+          whereArgs: [account],
+        )).map(Message.fromRow).toList();
+        final topics = <String>{
+          if (m.isTopic) m.remoteId.isEmpty ? m.id : m.remoteId,
+        };
+        var more = m.isTopic;
+        while (more) {
+          more = false;
+          for (final child in all) {
+            if (child.isTopic &&
+                topics.contains(child.topicId) &&
+                topics.add(child.remoteId.isEmpty ? child.id : child.remoteId)) {
+              more = true;
+            }
+          }
+        }
+        final selected = all
+            .where(
+              (child) =>
+                  child.id == id ||
+                  topics.contains(child.topicId) ||
+                  (!m.isUpdate &&
+                      m.remoteId.isNotEmpty &&
+                      child.remoteId == m.remoteId),
+            )
+            .toList();
+        final sources = selected
+            .where((child) => !child.isUpdate && child.remoteId.isNotEmpty)
+            .map((child) => child.remoteId)
+            .toSet();
+        selected.addAll(
+          all
+              .where(
+                (child) =>
+                    child.isUpdate &&
+                    sources.contains(child.remoteId) &&
+                    !selected.any((picked) => picked.id == child.id),
+              )
+              .toList(),
+        );
+        final keys = <String>{for (final topic in topics) 'hide:topic:$topic'};
+        for (final child in selected) {
+          keys.add('hide:id:${child.id}');
+          if (!child.isUpdate && child.remoteId.isNotEmpty) {
+            keys.add('hide:remote:${child.remoteId}');
+          }
+        }
+        for (final key in keys) {
+          await tx.insert('settings', {
+            'account': account,
+            'k': key,
+            'v': '1',
+          }, conflictAlgorithm: ConflictAlgorithm.replace);
+        }
+        for (final child in selected) {
+          await tx.rawUpdate(
+            "UPDATE messages SET unread=0,status=CASE WHEN status IN ('queued','uncertain') THEN 'cancelled' ELSE status END WHERE account=? AND id=?",
+            [account, child.id],
+          );
+        }
+        return MessageDeleteResult.deleted;
+      });
+    } finally {
+      await unlock(lease);
+    }
+  }
+
   Future<void> put(Message m) async {
     await db.insert(
       'messages',
@@ -282,6 +386,7 @@ class Store {
 
   Future<bool> ingest(Message m, {required bool baseline}) async =>
       db.transaction((tx) async {
+        if (isHidden(m, await hiddenMessages(tx))) return false;
         final rows = await tx.query(
           'messages',
           where: 'account=? AND id=?',

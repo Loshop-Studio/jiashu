@@ -10,6 +10,7 @@ import 'package:jiashu/api.dart';
 import 'package:jiashu/data.dart';
 import 'package:jiashu/protocol.dart';
 import 'package:jiashu/sync.dart';
+import 'package:jiashu/native_note.dart';
 import 'native_fixture.dart';
 
 void main() {
@@ -101,9 +102,15 @@ void main() {
       await engine.run();
       expect((await store.messages()).single.status, 'uncertain');
       await engine.run();
-      expect(fixture.registrations, 1);
+      expect(fixture.registrations, 2);
       expect(fixture.tokens, 1);
-      expect(fixture.order, [...List.filled(9, 'put'), 'resources', 'note']);
+      expect(fixture.order, [
+        ...List.filled(9, 'put'),
+        'resources',
+        'note',
+        'note',
+      ]);
+      expect(fixture.notes.last['version'], 1);
       expect((await store.messages()).single.status, 'synced');
       expect((await store.messages()).single.unread, false);
       expect((await store.messages()).single.images, hasLength(1));
@@ -112,6 +119,7 @@ void main() {
       final other = SyncEngine(session, otherDb, apiFactory: fixture.api);
       expect((await other.run()).incoming, 0);
       expect((await otherDb.messages()).single.role, 'dad');
+      expect(fixture.registrations, 2);
     },
   );
   test(
@@ -126,9 +134,260 @@ void main() {
       expect(fixture.resources, isEmpty);
       expect((await store.messages()).single.status, 'uncertain');
       expect((await engine.run()).status, '同步完成');
-      expect(fixture.registrations, 1);
+      expect(fixture.registrations, 2);
       expect(fixture.objects, hasLength(9));
       expect((await store.messages()).single.status, 'synced');
+    },
+  );
+  test('Lost publication response recovers without a third write', () async {
+    final fixture = NativeFixture()..losePublicationResponse = true;
+    await store.set('folder', 'root');
+    final engine = SyncEngine(session, store, apiFactory: fixture.api);
+    await engine.enqueue('补登记响应丢失');
+    await engine.run();
+    expect((await store.messages()).single.status, 'uncertain');
+    expect(fixture.notes.last['version'], 1);
+    await engine.run();
+    expect((await store.messages()).single.status, 'synced');
+    expect(fixture.registrations, 2);
+    expect(fixture.tokens, 1);
+    expect(fixture.objects.length, 9);
+  });
+  test(
+    'Rejected publication stays pending and retries only the index',
+    () async {
+      final fixture = NativeFixture()..rejectPublication = true;
+      await store.set('folder', 'root');
+      final engine = SyncEngine(session, store, apiFactory: fixture.api);
+      await engine.enqueue('补登记待确认');
+      await engine.run();
+      await engine.run();
+      expect((await store.messages()).single.status, 'uncertain');
+      expect(fixture.notes.last['version'], 0);
+      fixture.rejectPublication = false;
+      await engine.run();
+      expect((await store.messages()).single.status, 'synced');
+      expect(fixture.notes.last['version'], 1);
+      expect(fixture.tokens, 1);
+      expect(fixture.order.where((v) => v == 'put').length, 9);
+    },
+  );
+  test(
+    'Existing version zero own note repairs silently; child notes stay untouched',
+    () async {
+      final fixture = NativeFixture();
+      await store.set('folder', 'root');
+      final engine = SyncEngine(session, store, apiFactory: fixture.api);
+      await engine.enqueue('旧版本已保存消息');
+      await engine.run();
+      fixture.notes.last['version'] = 0; // Old app had accepted this as synced.
+      fixture.notes.add({
+        'fileId': 'child-note',
+        'parentId': 'root',
+        'fileName': '孩子的原笔记',
+        'type': 12,
+        'shared': false,
+        'version': 0,
+      });
+      await engine.run();
+      expect(fixture.registrations, 3);
+      expect(
+        fixture.notes.singleWhere(
+          (n) => n['fileId'] != 'root' && n['fileId'] != 'child-note',
+        )['version'],
+        1,
+      );
+      expect(
+        fixture.notes.singleWhere(
+          (n) => n['fileId'] == 'child-note',
+        )['version'],
+        0,
+      );
+      expect((await store.messages()).where((m) => m.isUpdate), isEmpty);
+      await engine.run();
+      expect(fixture.registrations, 3);
+    },
+  );
+  test(
+    'Re-read refuses to overwrite a moved, renamed or shared note',
+    () async {
+      final fixture = NativeFixture();
+      await store.set('folder', 'root');
+      final engine = SyncEngine(session, store, apiFactory: fixture.api);
+      await engine.enqueue('核对并发修改');
+      await engine.run();
+      final expected = Map<String, dynamic>.from(fixture.notes.last)
+        ..['version'] = 0;
+      for (final change in [
+        {'fileName': '孩子重命名'},
+        {'parentId': 'other-folder'},
+        {'fileUrl': 'https://ezy-test.oss-cn-hangzhou.aliyuncs.com/changed'},
+        {'shared': true},
+        {'isRecycleBin': true},
+        {'version': null},
+      ]) {
+        fixture.notes.last
+          ..clear()
+          ..addAll(expected)
+          ..addAll(change);
+        final api = fixture.api(session);
+        await expectLater(
+          api.publishNativeNote(expected),
+          throwsA(isA<ApiFailure>()),
+        );
+        api.close();
+      }
+      expect(fixture.registrations, 2);
+    },
+  );
+  test(
+    'Another client already published the note; do not write again',
+    () async {
+      final fixture = NativeFixture();
+      await store.set('folder', 'root');
+      final engine = SyncEngine(session, store, apiFactory: fixture.api);
+      await engine.enqueue('核对已有版本');
+      await engine.run();
+      final expected = Map<String, dynamic>.from(fixture.notes.last)
+        ..['version'] = 0;
+      final api = fixture.api(session);
+      expect((await api.publishNativeNote(expected))['version'], 1);
+      api.close();
+      expect(fixture.registrations, 2);
+    },
+  );
+  test('Publication requires a confirmed higher version on readback', () async {
+    final fixture = NativeFixture()..rejectPublication = true;
+    await store.set('folder', 'root');
+    final engine = SyncEngine(session, store, apiFactory: fixture.api);
+    await engine.enqueue('核对服务器版本');
+    await engine.run();
+    fixture.rejectPublication = false;
+    fixture.beforeNoteRead = () {
+      fixture.notes.last['version'] = 0;
+    };
+    await engine.run();
+    expect((await store.messages()).single.status, 'uncertain');
+    expect(fixture.tokens, 1);
+  });
+  test(
+    'Upgrade unsent legacy ID once; lost response reuses the new ID',
+    () async {
+      final fixture = NativeFixture()..loseFinalResponse = true;
+      await store.set('folder', 'root');
+      final engine = SyncEngine(session, store, apiFactory: fixture.api);
+      final id = await engine.enqueue('升级前的待发送消息');
+      final queued = (await store.get(id))!;
+      await store.put(
+        Message.fromRow({
+          ...queued.row(session.account),
+          'remoteId': NativeNote.legacyFileId(id),
+        }),
+      );
+      await engine.run();
+      expect((await store.get(id))!.remoteId, id);
+      expect((await store.get(id))!.status, 'uncertain');
+      expect(fixture.notes.last['fileId'], id);
+      await engine.run();
+      expect((await store.get(id))!.status, 'synced');
+      expect((await store.messages()).length, 1);
+      expect(fixture.tokens, 1);
+      expect(fixture.registrations, 2);
+    },
+  );
+  test(
+    'Registered legacy note stays readable without replacement or publication',
+    () async {
+      final fixture = NativeFixture();
+      await store.set('folder', 'root');
+      final engine = SyncEngine(session, store, apiFactory: fixture.api);
+      final id = await engine.enqueue('已登记的历史消息');
+      await engine.run();
+      final legacy = NativeNote.legacyFileId(id);
+      fixture.notes.last
+        ..['fileId'] = legacy
+        ..['version'] = 0;
+      for (final r in fixture.resources) {
+        r['fileId'] = legacy;
+      }
+      final original = (await store.get(id))!;
+      await store.put(
+        Message.fromRow({...original.row(session.account), 'remoteId': legacy}),
+      );
+      await engine.run();
+      expect((await store.get(id))!.remoteId, legacy);
+      expect((await store.messages()).length, 1);
+      final freshStore = Store(db, 'fresh-install-legacy');
+      expect(
+        (await SyncEngine(
+          session,
+          freshStore,
+          apiFactory: fixture.api,
+        ).run()).incoming,
+        0,
+      );
+      expect((await freshStore.messages()).single.role, 'dad');
+      expect((await freshStore.messages()).single.remoteId, legacy);
+      expect(fixture.registrations, 2);
+      expect(fixture.tokens, 1);
+      expect(fixture.notes.last['version'], 0);
+    },
+  );
+  test(
+    'Legacy ID registered outside the private tree cannot create a replacement',
+    () async {
+      final fixture = NativeFixture();
+      await store.set('folder', 'root');
+      final engine = SyncEngine(session, store, apiFactory: fixture.api);
+      final id = await engine.enqueue('旧编号冲突');
+      final legacy = NativeNote.legacyFileId(id);
+      final queued = (await store.get(id))!;
+      await store.put(
+        Message.fromRow({...queued.row(session.account), 'remoteId': legacy}),
+      );
+      fixture.notes.add({
+        'fileId': legacy,
+        'parentId': 'elsewhere',
+        'type': 12,
+        'fileName': letterTitle('dad', id, queued.text),
+        'shared': false,
+        'version': 0,
+      });
+      await engine.run();
+      expect((await store.get(id))!.status, 'conflict');
+      expect(fixture.tokens, 0);
+      expect(fixture.registrations, 0);
+    },
+  );
+  test(
+    'Recycled legacy note cannot be resurrected by the ID upgrade',
+    () async {
+      final fixture = NativeFixture();
+      await store.set('folder', 'root');
+      final engine = SyncEngine(session, store, apiFactory: fixture.api);
+      final id = await engine.enqueue('已删除的旧消息');
+      final queued = (await store.get(id))!;
+      final legacy = NativeNote.legacyFileId(id);
+      await store.put(
+        Message.fromRow({
+          ...queued.row(session.account),
+          'remoteId': legacy,
+          'status': 'uncertain',
+        }),
+      );
+      fixture.notes.add({
+        'fileId': legacy,
+        'parentId': 'root',
+        'fileName': letterTitle('dad', id, queued.text),
+        'type': 12,
+        'version': 1,
+        'shared': false,
+        'isRecycleBin': true,
+      });
+      await engine.run();
+      expect((await store.get(id))!.status, 'conflict');
+      expect(fixture.registrations, 0);
+      expect(fixture.tokens, 0);
     },
   );
   test('Denied or foreign account cannot cause any writes', () async {

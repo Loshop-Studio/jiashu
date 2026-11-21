@@ -304,17 +304,20 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   List<Message> get visibleMessages => topics.children(topicId);
   bool get canSend =>
       store != null &&
+      !deleting &&
       (topicId.isEmpty ||
           (currentTopic != null &&
               !currentTopic!.deleted &&
               currentTopic!.status != 'conflict'));
   String notesStatus = '正在连接云笔记…', columnsStatus = '在线专栏待检查', lastSync = '尚未同步';
   bool syncing = false,
+      deleting = false,
       foreground = true,
       background = false,
       notified = false,
       active = true;
   int unread = 0;
+  int refreshGeneration = 0;
   Session get session => widget.session;
   @override
   void initState() {
@@ -367,21 +370,26 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
 
   Future<void> refresh() async {
     if (store == null) return;
-    final list = await store!.messages();
+    final generation = ++refreshGeneration;
+    final list = await store!.visibleMessages();
     final old = {for (final m in messages) m.id: m};
     for (final m in list) {
       if (old[m.id] != null && old[m.id]!.contentVersion != m.contentVersion) {
         for (final url in m.images) {
           await NetworkImage(url).evict();
           // Image.network(cacheWidth: 800) uses a separate ResizeImage cache key.
-          await ResizeImage.resizeIfNeeded(800, null, NetworkImage(url)).evict();
+          await ResizeImage.resizeIfNeeded(
+            800,
+            null,
+            NetworkImage(url),
+          ).evict();
         }
       }
     }
     final ns = await store!.setting('notesStatus'),
         cs = await store!.setting('columnsStatus'),
         ls = await store!.setting('lastSync');
-    if (!mounted || !active) return;
+    if (!mounted || !active || generation != refreshGeneration) return;
     setState(() {
       messages = list;
       unread = list.where((m) => m.unread).length;
@@ -394,7 +402,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   }
 
   Future<void> sync({bool checkColumns = false}) async {
-    if (store == null || syncing || !active) return;
+    if (store == null || syncing || deleting || !active) return;
     setState(() => syncing = true);
     try {
       final result = await SyncEngine(
@@ -411,6 +419,78 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       }
     } finally {
       if (mounted && active) setState(() => syncing = false);
+    }
+  }
+
+  Future<void> deleteMessage(Message m) async {
+    if (store == null || !active || deleting) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(
+          m.isTopic
+              ? '删除这个目录？'
+              : m.isUpdate
+              ? '删除这条更新提醒？'
+              : '删除这条消息？',
+        ),
+        content: Text(
+          m.isTopic
+              ? '仅从本机家书移除“${m.text}”及其中的全部子目录、消息和更新提醒，云笔记原件保留。\n\n其中的待发消息将停止发送或重试；后续同步也不会重新显示这个目录。'
+              : m.isUpdate
+              ? '仅从本机家书移除这条提醒，原消息和云笔记保留。之后笔记再次更新仍会提醒。'
+              : '仅从本机家书移除这条消息及关联的更新提醒，云笔记原件保留。\n\n待发消息将停止发送或重试；发送结果未确认的消息可能已经保存在云笔记。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted || !active) return;
+    setState(() => deleting = true);
+    try {
+      final result = await store!.hideMessage(m.id);
+      await refresh();
+      if (result == MessageDeleteResult.deleted &&
+          m.isTopic &&
+          mounted &&
+          active) {
+        if (topicId.isNotEmpty && !topics.folders.containsKey(topicId)) {
+          openTopic(topics.folders.containsKey(m.topicId) ? m.topicId : '');
+        }
+        drafts.removeWhere(
+          (id, _) => id.isNotEmpty && !topics.folders.containsKey(id),
+        );
+      }
+      if (result == MessageDeleteResult.deleted && unread == 0) {
+        await Alerts.plugin.cancel(100);
+        if (mounted && active) setState(() => notified = false);
+      }
+      if (!mounted || !active) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(switch (result) {
+            MessageDeleteResult.deleted => '已从本机家书删除，云笔记保留',
+            MessageDeleteResult.busy => '正在同步，请稍后再删除',
+            MessageDeleteResult.notFound => '消息已不存在',
+          }),
+        ),
+      );
+    } catch (e) {
+      if (mounted && active) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(safeError(e))));
+      }
+    } finally {
+      if (mounted && active) setState(() => deleting = false);
     }
   }
 
@@ -737,6 +817,19 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
             onPressed: settings,
             icon: const Icon(Icons.tune),
           ),
+          if (currentTopic != null)
+            PopupMenuButton<String>(
+              key: const ValueKey('current-topic-menu'),
+              tooltip: '目录操作',
+              enabled: !syncing && !deleting,
+              onSelected: (_) {
+                final topic = currentTopic;
+                if (topic != null) deleteMessage(topic);
+              },
+              itemBuilder: (_) => [
+                const PopupMenuItem(value: 'delete', child: Text('删除当前目录')),
+              ],
+            ),
         ],
       ),
       body: SafeArea(
@@ -953,12 +1046,25 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
               ? (m.status == 'conflict' ? '话题位置已改变 · 已停止发送' : '等待同步，可先写消息')
               : '${children.where((c) => !c.isTopic).length} 条消息 · ${children.where((c) => c.isTopic).length} 个分支${m.edited ? ' · 已编辑' : ''}',
         ),
-        trailing: count > 0
-            ? Badge(
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (count > 0)
+              Badge(
                 label: Text('$count'),
                 child: const Icon(Icons.chevron_right),
-              )
-            : const Icon(Icons.chevron_right),
+              ),
+            PopupMenuButton<String>(
+              key: ValueKey('topic-menu:${m.id}'),
+              tooltip: '目录操作',
+              enabled: !syncing && !deleting,
+              onSelected: (_) => deleteMessage(m),
+              itemBuilder: (_) => [
+                const PopupMenuItem(value: 'delete', child: Text('删除目录')),
+              ],
+            ),
+          ],
+        ),
         onTap: () => openTopic(m.remoteId),
       ),
     );
@@ -1004,9 +1110,26 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           children: [
             Padding(
               padding: const EdgeInsets.only(bottom: 6, left: 4, right: 4),
-              child: Text(
-                '$name  ·  ${timeLabel(m.time)}${m.edited ? ' · 已编辑' : ''}${m.unread ? '  ●' : ''}',
-                style: const TextStyle(color: muted, fontSize: 11),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: Text(
+                      '$name  ·  ${timeLabel(m.time)}${m.edited ? ' · 已编辑' : ''}${m.unread ? '  ●' : ''}',
+                      style: const TextStyle(color: muted, fontSize: 11),
+                    ),
+                  ),
+                  PopupMenuButton<String>(
+                    key: ValueKey('message-menu:${m.id}'),
+                    tooltip: '消息操作',
+                    enabled: !syncing && !deleting,
+                    icon: const Icon(Icons.more_horiz, size: 20, color: muted),
+                    onSelected: (_) => deleteMessage(m),
+                    itemBuilder: (_) => [
+                      const PopupMenuItem(value: 'delete', child: Text('删除消息')),
+                    ],
+                  ),
+                ],
               ),
             ),
             Container(

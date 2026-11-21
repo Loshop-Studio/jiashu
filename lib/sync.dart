@@ -112,7 +112,12 @@ class SyncEngine {
       );
       if (roots.length != 1) throw const ApiFailure('未能确认家书私有目录');
       await store.set('folderVerified', '1');
-      var tree = NoteTree(notes, folder);
+      final hidden = await store.hiddenMessages();
+      final hiddenFolders = hidden
+          .where((key) => key.startsWith('hide:topic:'))
+          .map((key) => key.substring('hide:topic:'.length))
+          .toSet();
+      var tree = NoteTree(notes, folder, hiddenFolders: hiddenFolders);
       final baseline = await store.setting('treeBaseline') != '1';
       final previous = await store.messages();
       final byRemote = {
@@ -121,6 +126,7 @@ class SyncEngine {
         ))
           m.remoteId: m,
       };
+      final localOwners = {for (final m in byRemote.values) m.id: m.remoteId};
       var warnings = tree.excluded, periodicBudget = 20;
       final now = DateTime.now().millisecondsSinceEpoch;
       // Oldest resource checks first so unchanged notes cannot starve one another.
@@ -129,19 +135,29 @@ class SyncEngine {
           (a, b) => (byRemote['${a['fileId']}']?.resourceCheckedAt ?? 0)
               .compareTo(byRemote['${b['fileId']}']?.resourceCheckedAt ?? 0),
         );
-      for (final n in nodes) {
+      for (var n in nodes) {
         await checkpoint();
         final fileId = '${n['fileId']}', title = '${n['fileName'] ?? ''}';
         final topic = '${n['type']}' == '0';
         final parsed = parseLetter(title);
-        final expectedId = parsed == null
-            ? null
-            : topic
-            ? parsed.id
-            : NativeNote.fileId(parsed.id);
-        final valid = expectedId == fileId ? parsed : null;
-        final id = byRemote[fileId]?.id ?? valid?.id ?? 'note:$fileId';
+        final valid =
+            parsed != null &&
+                (fileId == parsed.id ||
+                    (!topic && fileId == NativeNote.legacyFileId(parsed.id)))
+            ? parsed
+            : null;
+        var id = byRemote[fileId]?.id ?? valid?.id ?? 'note:$fileId';
+        // Distinct server objects may share a JS1 title. Never overwrite one
+        // object's history or edits with another object's content.
+        if (localOwners[id] != null && localOwners[id] != fileId) {
+          id = 'note:$fileId';
+        }
+        localOwners[id] = fileId;
         final old = byRemote[fileId] ?? await store.get(id);
+        if (hidden.contains('hide:id:$id') ||
+            hidden.contains('hide:remote:$fileId')) {
+          continue;
+        }
         if (old?.status == 'conflict') continue;
         if (old != null &&
             (old.status == 'queued' || old.status == 'uncertain') &&
@@ -152,16 +168,21 @@ class SyncEngine {
           await store.put(old.withStatus('conflict'));
           continue;
         }
-        final version = digest('$title|${n['version']}|${n['updateTime']}');
+        var version = digest('$title|${n['version']}|${n['updateTime']}');
         var images = old?.images ?? <String>[];
         var content = topic ? digest(title) : old?.contentVersion ?? '';
         var bodyDigest = old?.bodyDigest ?? '';
         var checked = old?.resourceCheckedAt ?? 0;
         var resourceFailed = false;
+        final needsPublication =
+            !topic && valid?.id == fileId && '${n['version']}' == '0';
+        var publicationFailed = needsPublication;
         final changed =
             old == null || old.version != version || content.isEmpty;
         if (!topic &&
-            (changed || (now - checked >= 60000 && periodicBudget > 0))) {
+            (needsPublication ||
+                changed ||
+                (now - checked >= 60000 && periodicBudget > 0))) {
           if (!changed) periodicBudget--;
           try {
             final result = await api.noteContent(fileId);
@@ -170,6 +191,11 @@ class SyncEngine {
             content = digest('$title|${result.digest}');
             bodyDigest = result.digest;
             checked = now;
+            if (needsPublication) {
+              n = await api.publishNativeNote(n, checkpoint: checkpoint);
+              version = digest('$title|${n['version']}|${n['updateTime']}');
+              publicationFailed = false;
+            }
           } on LoginRequired {
             rethrow;
           } catch (_) {
@@ -179,7 +205,9 @@ class SyncEngine {
         }
         // Title-only arrival is visible immediately; a delayed preview is not
         // another new message. A broken note cannot block other topic branches.
-        final pending = resourceFailed && old != null && old.status != 'synced';
+        final pending =
+            publicationFailed ||
+            (resourceFailed && old != null && old.status != 'synced');
         if (await store.ingest(
           Message(
             id: id,
@@ -209,14 +237,18 @@ class SyncEngine {
       await store.set('treeBaseline', '1');
       await store.set('baseline', '1');
       final pending = (await store.messages())
-          .where((m) => m.status == 'queued' || m.status == 'uncertain')
+          .where(
+            (m) =>
+                !Store.isHidden(m, hidden) &&
+                (m.status == 'queued' || m.status == 'uncertain'),
+          )
           .toList();
       while (pending.isNotEmpty) {
         var progressed = false;
         for (final m in List<Message>.of(pending)) {
           await checkpoint();
           final target = m.topicId.isEmpty ? folder : m.topicId;
-          final fileId = remoteId(m);
+          var fileId = remoteId(m);
           final targetBlocked = (await store.messages()).any(
             (p) =>
                 p.isTopic &&
@@ -253,7 +285,39 @@ class SyncEngine {
             progressed = true;
             continue;
           }
-          await store.put(m.withStatus('uncertain'));
+          // Upgrade only unregistered pending notes. A registered legacy note
+          // is reconciled above, never silently copied or deleted.
+          if (!m.isTopic && !RegExp(r'^[a-f0-9]{32}$').hasMatch(m.id)) {
+            await store.put(m.withStatus('conflict'));
+            pending.remove(m);
+            progressed = true;
+            continue;
+          }
+          if (!m.isTopic && fileId == NativeNote.legacyFileId(m.id)) {
+            final allStates = await api.allNotes(includeRecycled: true);
+            if (allStates.any(
+              (n) => '${n['fileId']}' == fileId || '${n['fileId']}' == m.id,
+            )) {
+              await store.put(m.withStatus('conflict'));
+              pending.remove(m);
+              progressed = true;
+              continue;
+            }
+            await checkpoint();
+            fileId = NativeNote.fileId(m.id);
+          }
+          if (!m.isTopic && fileId != NativeNote.fileId(m.id)) {
+            await store.put(m.withStatus('conflict'));
+            pending.remove(m);
+            progressed = true;
+            continue;
+          }
+          await store.put(
+            Message.fromRow({
+              ...m.withStatus('uncertain').row(session.account),
+              'remoteId': fileId,
+            }),
+          );
           if (m.isTopic) {
             await api.addFolder(
               fileId,
@@ -264,8 +328,8 @@ class SyncEngine {
             await api.addNativeNote(m, target, checkpoint: checkpoint);
           }
           notes = await api.allNotes();
-          tree = NoteTree(notes, folder);
-          final n = tree.nodes[fileId];
+          tree = NoteTree(notes, folder, hiddenFolders: hiddenFolders);
+          var n = tree.nodes[fileId];
           if (n == null ||
               '${n['parentId']}' != target ||
               '${n['type']}' != (m.isTopic ? '0' : '12') ||
@@ -275,6 +339,9 @@ class SyncEngine {
           final result = m.isTopic ? null : await api.noteContent(fileId);
           if (result != null && result.images.isEmpty) {
             throw const ApiFailure('笔记已登记，页面资源待核对');
+          }
+          if (!m.isTopic && (int.tryParse('${n['version']}') ?? 0) < 1) {
+            n = await api.publishNativeNote(n, checkpoint: checkpoint);
           }
           final title = '${n['fileName']}';
           await store.ingest(
