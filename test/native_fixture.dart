@@ -27,6 +27,7 @@ class NativeFixture {
   int registrations = 0, tokens = 0;
   bool loseFinalResponse = false, failOneUpload = false;
   bool losePublicationResponse = false, rejectPublication = false;
+  bool loseResourceResponse = false;
   void Function()? beforeNoteRead;
   SchoolApi api(Session session) => SchoolApi(
     session,
@@ -97,15 +98,15 @@ class NativeFixture {
         );
       }
       if (request.url.path.endsWith('Resources/AddOrUpdate')) {
-        resources
-          ..clear()
-          ..addAll(
-            (codec.decode(request.body) as List).map(
-              (r) => Map<String, dynamic>.from(r)..['userId'] = session.userId,
-            ),
+        final rows = (codec.decode(request.body) as List).cast<Map>();
+        for (final r in rows) {
+          resources.removeWhere(
+            (old) => old['id'] == r['id'] && old['fileId'] == r['fileId'],
           );
-        expect(objects.length, 9);
-        for (final r in resources) {
+          resources.add(
+            Map<String, dynamic>.from(r)..['userId'] = session.userId,
+          );
+          if (r['wasDeleted'] == true) continue;
           expect(r['fileId'], matches(RegExp(r'^[a-f0-9]{32}$')));
           expect(Uri.parse(r['ossImageUrl']).scheme, 'http');
           final bytes = objects[Uri.parse(r['ossImageUrl']).path];
@@ -113,11 +114,15 @@ class NativeFixture {
           expect(r['md5'], md5.convert(bytes!).toString().toUpperCase());
         }
         order.add('resources');
+        if (loseResourceResponse) {
+          loseResourceResponse = false;
+          throw http.ClientException('resource response lost');
+        }
         return cloud(null);
       }
       if (request.url.path.endsWith('Notes/AddOrUpdate')) {
         registrations++;
-        expect(resources.length, 9);
+        expect(resources.length, greaterThanOrEqualTo(9));
         final n = Map<String, dynamic>.from(codec.decode(request.body));
         expect(n['type'], '12');
         expect(n['fileId'], matches(RegExp(r'^[a-f0-9]{32}$')));

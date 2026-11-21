@@ -5,6 +5,7 @@ import 'api.dart';
 import 'data.dart';
 import 'protocol.dart';
 import 'native_note.dart';
+import 'note_edit.dart';
 import 'auth.dart';
 import 'topics.dart';
 
@@ -28,7 +29,7 @@ class SyncEngine {
     bool topic = false,
   }) async {
     final id = newId();
-    letterTitle(session.role, id, body);
+    letterTitle(session.role, body);
     await store.put(
       Message(
         id: id,
@@ -118,6 +119,35 @@ class SyncEngine {
           .map((key) => key.substring('hide:topic:'.length))
           .toSet();
       var tree = NoteTree(notes, folder, hiddenFolders: hiddenFolders);
+      var warnings = tree.excluded, periodicBudget = 20;
+      for (final receipt in await store.pendingPageEdits()) {
+        final expected = receipt['index'] as Map<String, dynamic>;
+        final id = expected['fileId'] as String, node = tree.nodes[id];
+        if (node == null ||
+            hidden.contains('hide:remote:$id') ||
+            [
+              'fileName',
+              'parentId',
+              'fileUrl',
+            ].any((k) => node[k] != expected[k])) {
+          await store.finishPageEdit(id);
+          continue;
+        }
+        try {
+          await NotePageEdit.confirm(
+            api,
+            store,
+            folder,
+            receipt,
+            checkpoint,
+            recovering: true,
+          );
+        } on LoginRequired {
+          rethrow;
+        } catch (_) {
+          warnings++;
+        }
+      }
       final baseline = await store.setting('treeBaseline') != '1';
       final previous = await store.messages();
       final byRemote = {
@@ -127,7 +157,6 @@ class SyncEngine {
           m.remoteId: m,
       };
       final localOwners = {for (final m in byRemote.values) m.id: m.remoteId};
-      var warnings = tree.excluded, periodicBudget = 20;
       final now = DateTime.now().millisecondsSinceEpoch;
       // Oldest resource checks first so unchanged notes cannot starve one another.
       final nodes = tree.nodes.values.toList()
@@ -139,14 +168,8 @@ class SyncEngine {
         await checkpoint();
         final fileId = '${n['fileId']}', title = '${n['fileName'] ?? ''}';
         final topic = '${n['type']}' == '0';
-        final parsed = parseLetter(title);
-        final valid =
-            parsed != null &&
-                (fileId == parsed.id ||
-                    (!topic && fileId == NativeNote.legacyFileId(parsed.id)))
-            ? parsed
-            : null;
-        var id = byRemote[fileId]?.id ?? valid?.id ?? 'note:$fileId';
+        final valid = parseLetter(title, fileId, topic: topic);
+        var id = byRemote[fileId]?.id ?? valid?.legacyId ?? 'note:$fileId';
         // Distinct server objects may share a JS1 title. Never overwrite one
         // object's history or edits with another object's content.
         if (localOwners[id] != null && localOwners[id] != fileId) {
@@ -161,7 +184,8 @@ class SyncEngine {
         if (old?.status == 'conflict') continue;
         if (old != null &&
             (old.status == 'queued' || old.status == 'uncertain') &&
-            (title != letterTitle(old.role, old.id, old.text) ||
+            (valid?.role != old.role ||
+                valid?.body != old.text ||
                 '${n['parentId']}' !=
                     (old.topicId.isEmpty ? folder : old.topicId) ||
                 old.isTopic != topic)) {
@@ -175,7 +199,13 @@ class SyncEngine {
         var checked = old?.resourceCheckedAt ?? 0;
         var resourceFailed = false;
         final needsPublication =
-            !topic && valid?.id == fileId && '${n['version']}' == '0';
+            !topic &&
+            '${n['version']}' == '0' &&
+            valid != null &&
+            (valid.legacyId == fileId ||
+                (old?.id == fileId &&
+                    old?.role == valid.role &&
+                    old?.text == valid.body));
         var publicationFailed = needsPublication;
         final changed =
             old == null || old.version != version || content.isEmpty;
@@ -319,11 +349,7 @@ class SyncEngine {
             }),
           );
           if (m.isTopic) {
-            await api.addFolder(
-              fileId,
-              target,
-              letterTitle(m.role, m.id, m.text),
-            );
+            await api.addFolder(fileId, target, letterTitle(m.role, m.text));
           } else {
             await api.addNativeNote(m, target, checkpoint: checkpoint);
           }
@@ -333,7 +359,7 @@ class SyncEngine {
           if (n == null ||
               '${n['parentId']}' != target ||
               '${n['type']}' != (m.isTopic ? '0' : '12') ||
-              n['fileName'] != letterTitle(m.role, m.id, m.text)) {
+              n['fileName'] != letterTitle(m.role, m.text)) {
             throw const ApiFailure('发送结果待核对，暂未确认服务器保存');
           }
           final result = m.isTopic ? null : await api.noteContent(fileId);

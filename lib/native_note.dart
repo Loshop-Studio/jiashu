@@ -31,8 +31,7 @@ class NativeNote {
     return id;
   }
 
-  static String legacyFileId(String id) =>
-      'h${BigInt.parse(id, radix: 16).toRadixString(36).padLeft(32, '0')}';
+  static String legacyFileId(String id) => legacyNoteFileId(id);
   static String chinaDay(DateTime instant) {
     final d = instant.toUtc().add(const Duration(hours: 8));
     return '${d.year}${d.month.toString().padLeft(2, '0')}${d.day.toString().padLeft(2, '0')}';
@@ -117,29 +116,38 @@ class NativeNote {
     DateTime now, {
     Uint8List? pageImage,
   }) async {
-    final blobs = <String, Uint8List>{};
-    for (final path in templatePaths) {
-      final b = await rootBundle.load('assets/native_note/$path');
-      blobs[path] = b.buffer.asUint8List(b.offsetInBytes, b.lengthInBytes);
-    }
-    final png = pageImage ?? await render(message);
-    blobs['$page/screenshot.png'] = png;
-    // Despite the fixed .webp name, the existing template accepts PNG bytes.
-    blobs[imageName] = png;
     return NativeNote(
       uid,
       fileId(message.id),
       chinaDay(now),
       '${message.time}',
-      blobs,
+      await pageBlobs(pageImage ?? await render(message)),
     );
+  }
+
+  static Future<Map<String, Uint8List>> pageBlobs(Uint8List png) async {
+    final blobs = <String, Uint8List>{};
+    for (final path in templatePaths) {
+      final b = await rootBundle.load('assets/native_note/$path');
+      blobs[path] = b.buffer.asUint8List(b.offsetInBytes, b.lengthInBytes);
+    }
+    blobs['$page/screenshot.png'] = png;
+    // Despite the fixed .webp name, the existing template accepts PNG bytes.
+    blobs[imageName] = png;
+    return blobs;
   }
 
   String get prefix => 'note_v2/res/$uid/$day/$id/';
   String get pageBase =>
       '/storage/emulated/0/Android/data/com.friday.cloudsnote/userNote/$uid/note/$id/$pageHash';
   String key(String path) => '$prefix$pageHash/$path';
-  List<Map<String, Object>> resources(Uri root, DateTime instant) {
+  List<Map<String, Object>> resources(
+    Uri root,
+    DateTime instant, {
+    String? pageName,
+    int pageIndex = 0,
+  }) {
+    final base = pageName ?? pageBase;
     final stamp = instant
         .toUtc()
         .add(const Duration(hours: 8))
@@ -150,10 +158,10 @@ class NativeNote {
         .map(
           (entry) => <String, Object>{
             'id':
-                '$pageBase/${entry.key == imageName ? 'res/image/$imageName' : entry.key}',
+                '$base/${entry.key == imageName ? 'res/image/$imageName' : entry.key}',
             'fileId': id,
-            'pageName': pageBase,
-            'pageIndex': 0,
+            'pageName': base,
+            'pageIndex': pageIndex,
             'md5': md5.convert(entry.value).toString().toUpperCase(),
             'resourceType': entry.key == imageName
                 ? 0

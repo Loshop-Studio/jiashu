@@ -160,6 +160,7 @@ void main() {
     await tester.pumpWidget(JiashuApp(initial: s));
     await tester.pump(const Duration(seconds: 3));
     expect(find.text('今天的校园生活'), findsOneWidget);
+    expect(find.text('创建于 ${timeLabel(2)}'), findsOneWidget);
     expect(find.text('爸爸，今天的练习做完啦！'), findsNothing);
     await tester.tap(find.text('今天的校园生活'));
     await tester.pump(const Duration(seconds: 1));
@@ -313,6 +314,15 @@ void main() {
     expect(find.text('话题与日常消息'), findsOneWidget);
     expect(find.text('今天的校园生活'), findsNothing);
     expect((await store.visibleMessages()).single.id, 'old-history');
+    await tester.tap(find.byTooltip('设置与孩子回复说明'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('清空聊天记录'));
+    await tester.tap(find.text('清空聊天记录'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('清空'));
+    await tester.pumpAndSettle();
+    expect(find.text('从一句问候开始'), findsOneWidget);
+    expect(await store.visibleMessages(), isEmpty);
     expect((await store.messages()).where((m) => m.unread), isEmpty);
     await Alerts.permission();
     await Alerts.incoming(1);

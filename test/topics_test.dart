@@ -56,7 +56,7 @@ class TopicServer extends SchoolApi {
     await checkpoint?.call();
     noteWrites++;
     records.add(
-      node(NativeNote.fileId(m.id), parent, letterTitle(m.role, m.id, m.text)),
+      node(NativeNote.fileId(m.id), parent, letterTitle(m.role, m.text)),
     );
   }
 
@@ -112,6 +112,62 @@ void main() {
   tearDown(() => db.close());
   Future<Message> remote(String id) async => (await store.messages())
       .singleWhere((m) => m.remoteId == id && !m.isUpdate);
+
+  test(
+    'Clearing all chats keeps topics usable and new replies visible',
+    () async {
+      server.records.addAll([
+        node('t', 'root', '目录', topic: true),
+        node('old', 't', '同名回信'),
+        node('daily', 'root', '日常消息'),
+      ]);
+      await engine.run();
+      server.hashes['old'] = 'edited';
+      server.records.lastWhere((r) => r['fileId'] == 'old')['version'] = 2;
+      await engine.run();
+      final pending = await engine.enqueue('待发', topicId: 't');
+      final other = Store(db, 'other');
+      await other.put((await store.get(pending))!);
+      await store.lock('sync');
+      expect(await store.clearHistory(), false);
+      await store.unlock('sync');
+      expect(await store.clearHistory(), true);
+      expect((await store.visibleMessages()).single.remoteId, 't');
+      expect((await store.get(pending))!.status, 'cancelled');
+      expect((await store.messages()).where((m) => m.unread), isEmpty);
+      expect((await other.visibleMessages()).single.status, 'queued');
+      server.records.add(node('new', 't', '同名回信'));
+      expect((await engine.run()).incoming, 1);
+      expect(
+        (await store.visibleMessages()).map((m) => m.remoteId),
+        unorderedEquals(['t', 'new']),
+      );
+      expect(server.noteWrites, 0);
+    },
+  );
+
+  test(
+    'Same clean title creates distinct notes; legacy pending topic reconciles',
+    () async {
+      final topic = await engine.enqueue('旧目录', topic: true);
+      server.records.add(
+        node(topic, 'root', '爸爸：旧目录【JS1:$topic】', topic: true),
+      );
+      final a = await engine.enqueue('一起看', topicId: topic);
+      final b = await engine.enqueue('一起看', topicId: topic);
+      await engine.run();
+      expect(server.folderWrites, 0);
+      expect(
+        server.records
+            .where((n) => n['fileName'] == '爸爸：一起看')
+            .map((n) => n['fileId']),
+        unorderedEquals([a, b]),
+      );
+      await engine.run();
+      expect((await store.visibleMessages()).length, 3);
+      expect((await store.get(topic))!.status, 'synced');
+    },
+  );
 
   test(
     'Local deletion hides source and revisions across sync without changing server',
@@ -177,9 +233,7 @@ void main() {
     // A previously lost response may arrive later; retain its server object,
     // but never resurrect the deleted local conversation entry.
     final old = (await store.get(second))!;
-    server.records.add(
-      node(second, 'root', letterTitle(old.role, old.id, old.text)),
-    );
+    server.records.add(node(second, 'root', letterTitle(old.role, old.text)));
     await engine.run();
     expect(await store.visibleMessages(), isEmpty);
     expect(server.noteWrites, 0);
@@ -282,7 +336,7 @@ void main() {
     () async {
       const id = '0123456789abcdef0123456789abcdef';
       final legacy = NativeNote.legacyFileId(id);
-      final title = letterTitle('mom', id, '不同远端笔记');
+      const title = '妈妈：不同远端笔记【JS1:$id】';
       server.records.addAll([
         node(legacy, 'root', title),
         node(id, 'root', title),
@@ -306,10 +360,10 @@ void main() {
       const parent = '0123456789abcdef0123456789abcdef';
       const mom = '1123456789abcdef0123456789abcdef';
       server.records.addAll([
-        node(parent, 'root', letterTitle('dad', parent, '今天怎么样'), topic: true),
+        node(parent, 'root', letterTitle('dad', '今天怎么样'), topic: true),
         node('child-1', parent, '数学考了95分'),
         node('child-2', parent, '最后一题不会'),
-        node(NativeNote.fileId(mom), parent, letterTitle('mom', mom, '晚上一起看')),
+        node(NativeNote.fileId(mom), parent, letterTitle('mom', '晚上一起看')),
         node('branch', parent, '一起看错题', topic: true),
         node('child-3', 'branch', '解题过程'),
       ]);
@@ -486,7 +540,7 @@ void main() {
       expect((await engine.run()).incoming, 0);
       expect((await store.get(events.single.id))!.unread, false);
       // Rename with unchanged resource content is not a continuation.
-      server.records.last['fileName'] = letterTitle('dad', id, '改个标题');
+      server.records.last['fileName'] = letterTitle('dad', '改个标题');
       server.records.last['version'] = 3;
       expect((await engine.run()).incoming, 0);
       // Editing back to an earlier body is still a new observed change.

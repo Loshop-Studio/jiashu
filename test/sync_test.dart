@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -11,6 +12,7 @@ import 'package:jiashu/data.dart';
 import 'package:jiashu/protocol.dart';
 import 'package:jiashu/sync.dart';
 import 'package:jiashu/native_note.dart';
+import 'package:jiashu/note_edit.dart';
 import 'native_fixture.dart';
 
 void main() {
@@ -111,6 +113,7 @@ void main() {
         'note',
       ]);
       expect(fixture.notes.last['version'], 1);
+      expect(fixture.notes.last['fileName'], '爸爸：吃饭了吗');
       expect((await store.messages()).single.status, 'synced');
       expect((await store.messages()).single.unread, false);
       expect((await store.messages()).single.images, hasLength(1));
@@ -153,6 +156,113 @@ void main() {
     expect(fixture.tokens, 1);
     expect(fixture.objects.length, 9);
   });
+  test(
+    'Next sync finishes an interrupted page edit after restarting the app',
+    () async {
+      final fixture = NativeFixture();
+      await store.set('folder', 'root');
+      final engine = SyncEngine(session, store, apiFactory: fixture.api);
+      final id = await engine.enqueue('标题保持');
+      await engine.run();
+      final original = (await store.get(id))!;
+      final image = fixture.objects[Uri.parse(original.images.single).path]!;
+      fixture.loseResourceResponse = true;
+      final edited = Uint8List.fromList([...image, 0]);
+      await expectLater(
+        NotePageEdit(
+          original,
+          original.images.single,
+          image,
+        ).save(session, store, edited, apiFactory: fixture.api),
+        throwsA(isA<http.ClientException>()),
+      );
+      expect(await store.pendingPageEdits(), hasLength(1));
+      expect(fixture.notes.last['version'], 1);
+      final uploads = fixture.tokens;
+      final restarted = Store(db, session.account);
+      expect(
+        (await SyncEngine(
+          session,
+          restarted,
+          apiFactory: fixture.api,
+        ).run()).incoming,
+        0,
+      );
+      expect(await restarted.pendingPageEdits(), isEmpty);
+      expect(fixture.notes.last['version'], 2);
+      expect(fixture.notes.last['fileName'], '爸爸：标题保持');
+      expect(fixture.tokens, uploads);
+    },
+  );
+  test(
+    'Edit the second page of a child note and reconcile a lost save response',
+    () async {
+      final fixture = NativeFixture();
+      await store.set('folder', 'root');
+      final engine = SyncEngine(session, store, apiFactory: fixture.api);
+      final id = await engine.enqueue('原名');
+      await engine.run();
+      final originalRows = fixture.resources
+          .map(Map<String, dynamic>.from)
+          .toList();
+      fixture.notes.last['fileName'] = '孩子的笔记';
+      final preview = Map<String, dynamic>.from(
+        originalRows.singleWhere((r) => r['resourceType'] == 2),
+      );
+      final oldUrl = Uri.parse(preview['ossImageUrl']);
+      final newUrl = oldUrl.replace(path: '/second-page/preview.png');
+      final image = fixture.objects[oldUrl.path]!;
+      preview.addAll({
+        'id': 'second/preview.png',
+        'pageName': 'second',
+        'pageIndex': 1,
+        'ossImageUrl': newUrl.toString(),
+      });
+      fixture.resources.addAll([
+        preview,
+        {...preview, 'id': 'second/ink.bin', 'resourceType': 1},
+      ]);
+      await engine.run();
+      final child = (await store.get(id))!;
+      expect(child.role, 'child');
+      final edit = NotePageEdit(child, child.images[1], image);
+      final png = Uint8List.fromList(
+        base64Decode(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/pGQAAAAASUVORK5CYII=',
+        ),
+      );
+      fixture.losePublicationResponse = true;
+      await expectLater(
+        edit.save(session, store, png, apiFactory: fixture.api),
+        throwsA(isA<http.ClientException>()),
+      );
+      final writes = List.of(fixture.order);
+      await edit.save(session, store, png, apiFactory: fixture.api);
+      expect(fixture.order, writes);
+      expect(fixture.notes.last['fileName'], '孩子的笔记');
+      expect(fixture.notes.last['parentId'], 'root');
+      expect(fixture.notes.last['fileId'], id);
+      expect(fixture.resources.where((r) => r['pageIndex'] == 0), originalRows);
+      final second = fixture.resources.where(
+        (r) => r['pageIndex'] == 1 && r['wasDeleted'] != true,
+      );
+      expect(second.length, 9);
+      for (final r in second.where((r) => [0, 2].contains(r['resourceType']))) {
+        expect(fixture.objects[Uri.parse(r['ossImageUrl']).path], png);
+      }
+      await engine.run();
+      expect((await store.get(id))!.images.length, 2);
+      await expectLater(
+        NotePageEdit(
+          child,
+          child.images[1],
+          image,
+        ).save(session, store, png, apiFactory: fixture.api),
+        throwsA(isA<ApiFailure>()),
+      );
+      expect(fixture.order, writes);
+    },
+  );
   test(
     'Rejected publication stays pending and retries only the index',
     () async {
@@ -306,6 +416,7 @@ void main() {
       final legacy = NativeNote.legacyFileId(id);
       fixture.notes.last
         ..['fileId'] = legacy
+        ..['fileName'] = '爸爸：已登记的历史消息【JS1:$id】'
         ..['version'] = 0;
       for (final r in fixture.resources) {
         r['fileId'] = legacy;
@@ -349,7 +460,7 @@ void main() {
         'fileId': legacy,
         'parentId': 'elsewhere',
         'type': 12,
-        'fileName': letterTitle('dad', id, queued.text),
+        'fileName': letterTitle('dad', queued.text),
         'shared': false,
         'version': 0,
       });
@@ -378,7 +489,7 @@ void main() {
       fixture.notes.add({
         'fileId': legacy,
         'parentId': 'root',
-        'fileName': letterTitle('dad', id, queued.text),
+        'fileName': letterTitle('dad', queued.text),
         'type': 12,
         'version': 1,
         'shared': false,

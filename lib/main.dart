@@ -5,6 +5,7 @@ import 'package:flutter_background_service/flutter_background_service.dart';
 import 'alerts.dart';
 import 'api.dart';
 import 'data.dart';
+import 'note_editor.dart';
 import 'protocol.dart';
 import 'sync.dart';
 import 'topics.dart';
@@ -293,7 +294,8 @@ class ChatPage extends StatefulWidget {
 
 class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   Store? store;
-  final composer = TextEditingController(), scroll = ScrollController();
+  final composer = TextEditingController(),
+      scroll = ScrollController(keepScrollOffset: false);
   Timer? timer;
   StreamSubscription? backgroundEvents;
   List<Message> messages = [];
@@ -330,7 +332,9 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     store = await Store.open(session.account);
     await refresh();
     background = await store!.setting('background') == '1';
+    if (!active) return;
     if (background) await FlutterBackgroundService().startService();
+    if (!active) return;
     backgroundEvents = FlutterBackgroundService().on('updated').listen((
       event,
     ) async {
@@ -340,6 +344,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       if (count > 0 && foreground) announce(count);
     });
     await sync(checkColumns: true);
+    if (!active) return;
     timer = Timer.periodic(const Duration(seconds: 30), (_) async {
       if (!foreground || !active) return;
       final next = int.tryParse(await store!.setting('nextSync') ?? '0') ?? 0;
@@ -352,6 +357,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     foreground = state == AppLifecycleState.resumed;
     if (foreground && active) {
+      scrollBottom();
       refresh();
       sync();
     }
@@ -494,6 +500,54 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> clearHistory() async {
+    if (!active || store == null || deleting) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('清空聊天记录？'),
+        content: const Text(
+          '清空本机当前账号在所有话题中的消息和更新提醒，并取消待发消息。云端原件、话题目录和草稿保留，之后仍可接收新消息。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('清空'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted || !active) return;
+    setState(() => deleting = true);
+    try {
+      final cleared = await store!.clearHistory();
+      if (cleared) {
+        await refresh();
+        if (unread == 0) {
+          await Alerts.plugin.cancel(100);
+          if (mounted) setState(() => notified = false);
+        }
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(cleared ? '已清空本机聊天记录' : '正在同步，请稍后再清空')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(safeError(e))));
+      }
+    } finally {
+      if (mounted) setState(() => deleting = false);
+    }
+  }
+
   void announce(int count) {
     if (!mounted) return;
     setState(() => notified = true);
@@ -511,10 +565,11 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     final target = topicId, body = composer.text.trim();
     try {
       await SyncEngine(session, store!).enqueue(body, topicId: target);
+      if (!mounted || !active) return;
       drafts.remove(target);
       if (topicId == target) composer.clear();
       await refresh();
-      scrollBottom();
+      if (topicId == target) scrollBottom();
       await sync();
     } catch (e) {
       if (mounted) {
@@ -527,13 +582,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
 
   void scrollBottom() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (scroll.hasClients) {
-        scroll.animateTo(
-          scroll.position.maxScrollExtent,
-          duration: const Duration(milliseconds: 250),
-          curve: Curves.easeOut,
-        );
-      }
+      if (mounted && scroll.hasClients) scroll.jumpTo(0);
     });
   }
 
@@ -552,9 +601,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       topicId = id;
       composer.text = drafts[id] ?? '';
     });
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (scroll.hasClients) scroll.jumpTo(0);
-    });
+    scrollBottom();
   }
 
   Future<void> newTopic() async {
@@ -699,7 +746,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 title: const Text('后台接收与新消息提醒'),
-                subtitle: const Text('通知栏持续显示接收状态，约每分钟检查'),
+                subtitle: const Text('通知栏持续显示接收状态，约每 3 分钟检查一次'),
                 value: background,
                 onChanged: (v) async {
                   await toggleBackground(v);
@@ -753,6 +800,16 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                 style: TextStyle(fontSize: 12, color: muted, height: 1.6),
               ),
               const SizedBox(height: 16),
+              TextButton.icon(
+                onPressed: store == null || deleting
+                    ? null
+                    : () {
+                        Navigator.pop(context);
+                        clearHistory();
+                      },
+                icon: const Icon(Icons.delete_sweep_outlined),
+                label: const Text('清空聊天记录'),
+              ),
               TextButton.icon(
                 onPressed: () {
                   Navigator.pop(context);
@@ -892,7 +949,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                                     ? '爸爸'
                                     : currentTopic?.role == 'mom'
                                     ? '妈妈'
-                                    : '孩子'}开启的话题 · 下方消息彼此平级',
+                                    : '孩子'}开启 · ${timeLabel(currentTopic!.time)}',
                           style: const TextStyle(fontSize: 11, color: muted),
                         ),
                       ],
@@ -927,53 +984,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                   ),
                 ),
               ),
-            Expanded(
-              child: visibleMessages.isEmpty
-                  ? Center(
-                      child: Padding(
-                        padding: const EdgeInsets.all(32),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const Icon(
-                              Icons.mail_outline,
-                              size: 68,
-                              color: muted,
-                            ),
-                            const SizedBox(height: 20),
-                            const Text(
-                              '从一句问候开始',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(
-                                fontSize: 20,
-                                color: ink,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            const SizedBox(height: 12),
-                            const Text(
-                              '直接发送消息，或开启一个新话题。\n孩子在同一个话题目录里新建笔记即可回复。',
-                              textAlign: TextAlign.center,
-                              style: TextStyle(color: muted, height: 1.7),
-                            ),
-                            const SizedBox(height: 16),
-                            TextButton(
-                              onPressed: settings,
-                              child: const Text('查看通路与使用说明'),
-                            ),
-                          ],
-                        ),
-                      ),
-                    )
-                  : ListView.builder(
-                      controller: scroll,
-                      padding: const EdgeInsets.fromLTRB(18, 20, 18, 18),
-                      itemCount: visibleMessages.length,
-                      itemBuilder: (context, i) => visibleMessages[i].isTopic
-                          ? topicCard(visibleMessages[i])
-                          : bubble(visibleMessages[i]),
-                    ),
-            ),
+            Expanded(child: chatHistory()),
             Padding(
               padding: const EdgeInsets.fromLTRB(18, 8, 18, 4),
               child: Row(
@@ -1018,6 +1029,54 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       ),
     ),
   );
+
+  Widget chatHistory() {
+    final chatItems = visibleMessages;
+    return chatItems.isEmpty
+        ? Center(
+            child: Padding(
+              padding: const EdgeInsets.all(32),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.mail_outline, size: 68, color: muted),
+                  const SizedBox(height: 20),
+                  const Text(
+                    '从一句问候开始',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 20,
+                      color: ink,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  const Text(
+                    '直接发送消息，或开启一个新话题。\n孩子在同一个话题目录里新建笔记即可回复。',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: muted, height: 1.7),
+                  ),
+                  const SizedBox(height: 16),
+                  TextButton(
+                    onPressed: settings,
+                    child: const Text('查看通路与使用说明'),
+                  ),
+                ],
+              ),
+            ),
+          )
+        : ListView.builder(
+            reverse: true,
+            controller: scroll,
+            padding: const EdgeInsets.fromLTRB(18, 20, 18, 18),
+            itemCount: chatItems.length,
+            itemBuilder: (context, i) {
+              final m = chatItems[chatItems.length - 1 - i];
+              return m.isTopic ? topicCard(m) : bubble(m);
+            },
+          );
+  }
+
   Widget topicCard(Message m) {
     final children = topics
         .children(m.remoteId)
@@ -1039,12 +1098,18 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           overflow: TextOverflow.ellipsis,
           style: const TextStyle(fontWeight: FontWeight.w600),
         ),
-        subtitle: Text(
-          m.deleted
-              ? '已删除或移出 · 保留本机历史'
-              : m.status != 'synced'
-              ? (m.status == 'conflict' ? '话题位置已改变 · 已停止发送' : '等待同步，可先写消息')
-              : '${children.where((c) => !c.isTopic).length} 条消息 · ${children.where((c) => c.isTopic).length} 个分支${m.edited ? ' · 已编辑' : ''}',
+        subtitle: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('创建于 ${timeLabel(m.time)}'),
+            Text(
+              m.deleted
+                  ? '已删除或移出 · 保留本机历史'
+                  : m.status != 'synced'
+                  ? (m.status == 'conflict' ? '话题位置已改变 · 已停止发送' : '等待同步，可先写消息')
+                  : '${children.where((c) => !c.isTopic).length} 条消息 · ${children.where((c) => c.isTopic).length} 个分支${m.edited ? ' · 已编辑' : ''}',
+            ),
+          ],
         ),
         trailing: Row(
           mainAxisSize: MainAxisSize.min,
@@ -1068,6 +1133,42 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         onTap: () => openTopic(m.remoteId),
       ),
     );
+  }
+
+  Future<void> editNote(Message note) async {
+    final index = note.images.length == 1
+        ? 0
+        : await showModalBottomSheet<int>(
+            context: context,
+            showDragHandle: true,
+            builder: (context) => SafeArea(
+              child: ListView.builder(
+                shrinkWrap: true,
+                itemCount: note.images.length,
+                itemBuilder: (context, i) => ListTile(
+                  title: Text('编辑第 ${i + 1} 页'),
+                  onTap: () => Navigator.pop(context, i),
+                ),
+              ),
+            ),
+          );
+    if (index == null || !mounted || !active) return;
+    final saved = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(
+        builder: (_) => NoteEditor(
+          session: session,
+          store: store!,
+          note: note,
+          pageIndex: index,
+        ),
+      ),
+    );
+    if (saved == true && mounted && active) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('正文页面已保存')));
+      await refresh();
+    }
   }
 
   Widget bubble(Message m) {
@@ -1124,8 +1225,22 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                     tooltip: '消息操作',
                     enabled: !syncing && !deleting,
                     icon: const Icon(Icons.more_horiz, size: 20, color: muted),
-                    onSelected: (_) => deleteMessage(m),
+                    onSelected: (action) {
+                      if (action == 'edit') {
+                        editNote(page);
+                      } else {
+                        deleteMessage(m);
+                      }
+                    },
                     itemBuilder: (_) => [
+                      if (page.kind == 'note' &&
+                          !page.deleted &&
+                          page.status == 'synced' &&
+                          page.images.isNotEmpty)
+                        const PopupMenuItem(
+                          value: 'edit',
+                          child: Text('修改笔记正文'),
+                        ),
                       const PopupMenuItem(value: 'delete', child: Text('删除消息')),
                     ],
                   ),

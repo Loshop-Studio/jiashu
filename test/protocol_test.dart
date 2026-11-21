@@ -38,12 +38,22 @@ void main() {
   });
   test('Message identity survives Chinese and emoji', () {
     const id = '0123456789abcdef0123456789abcdef';
-    final p = parseLetter(letterTitle('mom', id, '今天怎么样？🌷'))!;
-    expect(p, (id: id, role: 'mom', body: '今天怎么样？🌷'));
-    expect(parseLetter('孩子的回信'), isNull);
-    expect(() => letterTitle('dad', id, '字' * 61), throwsFormatException);
-    expect(() => letterTitle('dad', id, 'a\nb'), throwsFormatException);
-    expect(() => letterTitle('admin', id, '你好'), throwsFormatException);
+    final title = letterTitle('mom', '今天怎么样？🌷');
+    expect(title, '妈妈：今天怎么样？🌷');
+    expect(parseLetter(title, id), (
+      legacyId: null,
+      role: 'mom',
+      body: '今天怎么样？🌷',
+    ));
+    expect(parseLetter('$title【JS1:$id】', id), (
+      legacyId: id,
+      role: 'mom',
+      body: '今天怎么样？🌷',
+    ));
+    expect(parseLetter('孩子的回信', id), isNull);
+    expect(() => letterTitle('dad', '字' * 61), throwsFormatException);
+    expect(() => letterTitle('dad', 'a\nb'), throwsFormatException);
+    expect(() => letterTitle('admin', '你好'), throwsFormatException);
   });
   test('Malformed tokens fail without exposing token', () {
     expect(

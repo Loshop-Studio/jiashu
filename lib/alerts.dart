@@ -104,7 +104,7 @@ Future<void> configureBackground() async {
       isForegroundMode: true,
       notificationChannelId: 'listening',
       initialNotificationTitle: '家书正在接收',
-      initialNotificationContent: '约每分钟检查一次；可在家书设置中停止',
+      initialNotificationContent: '约每 3 分钟检查一次，可在家书设置中停止',
       foregroundServiceNotificationId: 800,
       foregroundServiceTypes: [AndroidForegroundType.remoteMessaging],
     ),
@@ -179,6 +179,6 @@ void backgroundMain(ServiceInstance service) async {
   }
 
   service.on('sync').listen((_) => tick());
-  timer = Timer.periodic(const Duration(seconds: 60), (_) => tick());
+  timer = Timer.periodic(const Duration(minutes: 3), (_) => tick());
   await tick();
 }

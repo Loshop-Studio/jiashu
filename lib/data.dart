@@ -294,6 +294,42 @@ class Store {
     return (await messages()).where((m) => !isHidden(m, keys)).toList();
   }
 
+  Future<bool> clearHistory() async {
+    final lease = 'clear:${const Uuid().v4()}';
+    if (!await lock(lease)) return false;
+    try {
+      await db.transaction((tx) async {
+        await tx.rawInsert(
+          """
+          INSERT OR IGNORE INTO settings(account,k,v)
+          SELECT account,'hide:id:' || id,'1' FROM messages
+          WHERE account=? AND kind!='topic'
+        """,
+          [account],
+        );
+        await tx.rawInsert(
+          """
+          INSERT OR IGNORE INTO settings(account,k,v)
+          SELECT account,'hide:remote:' || remoteId,'1' FROM messages
+          WHERE account=? AND kind='note' AND remoteId!=''
+        """,
+          [account],
+        );
+        await tx.rawUpdate(
+          """
+          UPDATE messages SET unread=0, status=CASE
+            WHEN kind!='topic' AND status IN ('queued','uncertain') THEN 'cancelled'
+            ELSE status END WHERE account=?
+        """,
+          [account],
+        );
+      });
+      return true;
+    } finally {
+      await unlock(lease);
+    }
+  }
+
   Future<MessageDeleteResult> hideMessage(String id) async {
     final lease = 'delete:${const Uuid().v4()}';
     if (!await lock(lease)) return MessageDeleteResult.busy;
@@ -320,7 +356,9 @@ class Store {
           for (final child in all) {
             if (child.isTopic &&
                 topics.contains(child.topicId) &&
-                topics.add(child.remoteId.isEmpty ? child.id : child.remoteId)) {
+                topics.add(
+                  child.remoteId.isEmpty ? child.id : child.remoteId,
+                )) {
               more = true;
             }
           }
@@ -482,6 +520,24 @@ class Store {
       'k': key,
       'v': value,
     }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<List<Map<String, dynamic>>> pendingPageEdits() async =>
+      (await db.query(
+            'settings',
+            columns: ['v'],
+            where: 'account=? AND k LIKE ?',
+            whereArgs: [account, 'edit-index:%'],
+          ))
+          .map((r) => jsonDecode(r['v'] as String) as Map<String, dynamic>)
+          .toList();
+
+  Future<void> finishPageEdit(String id) async {
+    await db.delete(
+      'settings',
+      where: 'account=? AND k=?',
+      whereArgs: [account, 'edit-index:$id'],
+    );
   }
 
   // Cross-isolate lease prevents foreground and background from syncing together.

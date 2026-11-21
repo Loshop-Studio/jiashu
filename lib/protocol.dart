@@ -74,11 +74,9 @@ String principalFromToken(String token) {
   }
 }
 
-/// Titles remain readable in the unmodified student app (legacy folders and notes).
-/// The UUID provides cross-device idempotence; role labels are conventions only.
-String letterTitle(String role, String id, String body) {
-  if (!['dad', 'mom'].contains(role) ||
-      !RegExp(r'^[a-f0-9]{32}$').hasMatch(id)) {
+/// The server's fileId identifies a message; the visible title is just its byline and text.
+String letterTitle(String role, String body) {
+  if (!['dad', 'mom'].contains(role)) {
     throw const FormatException('Invalid letter identity');
   }
   if (body.trim().isEmpty ||
@@ -86,16 +84,30 @@ String letterTitle(String role, String id, String body) {
       body.contains(RegExp(r'[\r\n\x00-\x1f]'))) {
     throw const FormatException('请发送 1–60 字的单行短消息');
   }
-  return '${role == 'dad' ? '爸爸' : '妈妈'}：$body【JS1:$id】';
+  return '${role == 'dad' ? '爸爸' : '妈妈'}：$body';
 }
 
-({String id, String role, String body})? parseLetter(String title) {
-  final match = RegExp(r'^(爸爸|妈妈)：(.+)【JS1:([a-f0-9]{32})】$').firstMatch(title);
+String legacyNoteFileId(String id) =>
+    'h${BigInt.parse(id, radix: 16).toRadixString(36).padLeft(32, '0')}';
+
+({String? legacyId, String role, String body})? parseLetter(
+  String title,
+  String fileId, {
+  bool topic = false,
+}) {
+  final match = RegExp(
+    r'^(爸爸|妈妈)：(.+?)(?:【JS1:([a-f0-9]{32})】)?$',
+  ).firstMatch(title);
   if (match == null) return null;
+  final suffix = match[3];
+  final legacy =
+      suffix != null &&
+      (suffix == fileId || (!topic && legacyNoteFileId(suffix) == fileId));
+  if (!legacy && !RegExp(r'^[a-f0-9]{32}$').hasMatch(fileId)) return null;
   return (
-    id: match[3]!,
+    legacyId: legacy ? suffix : null,
     role: match[1] == '爸爸' ? 'dad' : 'mom',
-    body: match[2]!,
+    body: legacy ? match[2]! : title.substring(3),
   );
 }
 

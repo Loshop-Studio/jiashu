@@ -234,7 +234,7 @@ class SchoolApi {
     return n;
   }
 
-  Future<({List<String> images, String digest})> noteContent(String id) async {
+  Future<List<Map<String, dynamic>>> noteResources(String id) async {
     final query = NotesCodec().encode('fileId=$id');
     final d = await call(
       '/CloudNotes/api/Resources/GetByFileId?$query',
@@ -247,12 +247,17 @@ class SchoolApi {
     }
     final resources = (d['resourceList'] as List)
         .where((r) => r['wasDeleted'] != true && r['wasDeleted'] != 1)
+        .map((r) => Map<String, dynamic>.from(r))
         .toList();
     for (final r in resources) {
       if ('${r['fileId']}' != id || '${r['userId']}' != session.userId) {
         throw const ApiFailure('笔记资源身份不匹配');
       }
     }
+    return resources;
+  }
+
+  static String resourceDigest(List<Map<String, dynamic>> resources) {
     final fingerprints =
         resources
             .map(
@@ -261,6 +266,15 @@ class SchoolApi {
             )
             .toList()
           ..sort();
+    return sha256.convert(utf8.encode(jsonEncode(fingerprints))).toString();
+  }
+
+  Future<({List<String> images, String digest})> noteContent(String id) async =>
+      pageContent(await noteResources(id));
+
+  static ({List<String> images, String digest}) pageContent(
+    List<Map<String, dynamic>> resources,
+  ) {
     final rows = resources.where((e) => '${e['resourceType']}' == '2').toList()
       ..sort(
         (a, b) => (int.tryParse('${a['pageIndex']}') ?? 0).compareTo(
@@ -269,9 +283,6 @@ class SchoolApi {
       );
     final images = <String>[];
     for (final r in rows) {
-      if ('${r['fileId']}' != id || '${r['userId']}' != session.userId) {
-        throw const ApiFailure('笔记资源身份不匹配');
-      }
       final u = Uri.tryParse('${r['ossImageUrl']}');
       // Resource requests contain no school bearer token. Require an official OSS origin.
       if (u == null ||
@@ -283,10 +294,7 @@ class SchoolApi {
       }
       images.add(u.replace(scheme: 'https', port: 443).toString());
     }
-    return (
-      images: images,
-      digest: sha256.convert(utf8.encode(jsonEncode(fingerprints))).toString(),
-    );
+    return (images: images, digest: resourceDigest(resources));
   }
 
   Future<void> addNativeNote(
@@ -301,6 +309,32 @@ class SchoolApi {
       now,
       pageImage: await pageRenderer?.call(message),
     );
+    final root = await uploadPage(plan, now, checkpoint: checkpoint);
+    await checkpoint?.call();
+    await call(
+      '/CloudNotes/api/Resources/AddOrUpdate',
+      body: plan.resources(root, now),
+      notes: true,
+    );
+    await checkpoint?.call();
+    await call(
+      '/CloudNotes/api/Notes/AddOrUpdate',
+      body: {
+        'fileId': plan.id,
+        'fileName': letterTitle(message.role, message.text),
+        'parentId': parent,
+        'type': '12',
+        'fileUrl': root.resolve(plan.prefix).toString(),
+      },
+      notes: true,
+    );
+  }
+
+  Future<Uri> uploadPage(
+    NativeNote plan,
+    DateTime now, {
+    Future<void> Function()? checkpoint,
+  }) async {
     await checkpoint?.call();
     final sts = await call(
       '/api/services/app/ObjectStorage/GenerateTokenV2Async',
@@ -313,27 +347,9 @@ class SchoolApi {
     await plan.upload(client, sts, checkpoint: checkpoint);
     // Match the successfully opened tablet probe's stored URL format.
     // Actual uploads and app preview downloads still use verified HTTPS.
-    final root = NativeNote.endpoint(
+    return NativeNote.endpoint(
       sts['endpoint'],
     ).replace(scheme: 'http', port: 80);
-    await checkpoint?.call();
-    await call(
-      '/CloudNotes/api/Resources/AddOrUpdate',
-      body: plan.resources(root, now),
-      notes: true,
-    );
-    await checkpoint?.call();
-    await call(
-      '/CloudNotes/api/Notes/AddOrUpdate',
-      body: {
-        'fileId': plan.id,
-        'fileName': letterTitle(message.role, message.id, message.text),
-        'parentId': parent,
-        'type': '12',
-        'fileUrl': root.resolve(plan.prefix).toString(),
-      },
-      notes: true,
-    );
   }
 
   Future<int> columnPagesCount() async {
