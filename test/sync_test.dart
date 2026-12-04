@@ -50,6 +50,80 @@ void main() {
   tearDown(() async {
     await db.close();
   });
+  test(
+    'Photo survives restart and a lost registration response; stale bytes never confirm delivery',
+    () async {
+      final fixture = NativeFixture()..loseFinalResponse = true;
+      fixture.notes.add({
+        'fileId': 'weekend',
+        'parentId': 'root',
+        'fileName': '周末',
+        'type': 0,
+        'shared': false,
+      });
+      final engine = SyncEngine(session, store, apiFactory: fixture.api);
+      final png = await NativeNote.render(
+        Message(id: SyncEngine.newId(), role: 'mom', text: '周末合影', time: 1),
+      );
+      final id = await engine.enqueue('合影', topicId: 'weekend', photo: png);
+      final reopened = Store(db, session.account);
+      expect(await reopened.outgoingImage(id), png);
+      expect((await reopened.get(id))!.status, 'queued');
+      final sync = SyncEngine(session, reopened, apiFactory: fixture.api);
+      await sync.run();
+      final record = fixture.notes.singleWhere((n) => n['fileId'] == id);
+      expect(record['fileName'], '爸爸：合影');
+      expect(record['parentId'], 'weekend');
+      for (final type in ['0', '2']) {
+        final resource = fixture.resources.singleWhere(
+          (r) => '${r['resourceType']}' == type,
+        );
+        expect(fixture.objects[Uri.parse(resource['ossImageUrl']).path], png);
+      }
+      fixture.stalePreview = true;
+      await sync.run();
+      expect((await reopened.get(id))!.status, 'uncertain');
+      expect(await reopened.outgoingImage(id), png);
+      fixture.stalePreview = false;
+      final body = fixture.resources.singleWhere((r) => r['resourceType'] == 0);
+      final correctHash = body['md5'];
+      body['md5'] = 'stale';
+      await sync.run();
+      expect((await reopened.get(id))!.status, 'uncertain');
+      body['md5'] = correctHash;
+      await sync.run();
+      final saved = (await reopened.get(id))!;
+      expect(saved.status, 'synced');
+      expect(saved.images, hasLength(1));
+      expect(fixture.tokens, 1);
+      expect(fixture.notes.where((n) => n['fileId'] == id), hasLength(1));
+      expect(await db.query('outgoing_images'), isEmpty);
+    },
+  );
+
+  test(
+    'Cancelling and clearing queued pictures removes only the matching account payloads',
+    () async {
+      final large = Uint8List(3 * 1024 * 1024)..last = 127;
+      final engine = SyncEngine(session, store);
+      final first = await engine.enqueue('第一页', photo: large);
+      final second = await engine.enqueue('第二页', photo: large);
+      final other = Store(db, 'another');
+      await SyncEngine(session, other).enqueue('保留', photo: large);
+      expect((await store.outgoingImage(first)).last, 127);
+      await store.hideMessage(first);
+      expect((await store.get(first))!.status, 'cancelled');
+      expect((await store.outgoingImage(second)).length, large.length);
+      await store.clearHistory();
+      expect(
+        (await db.query(
+          'outgoing_images',
+          columns: ['account'],
+        )).single['account'],
+        other.account,
+      );
+    },
+  );
   Message child(String version) => Message(
     id: 'a',
     role: 'child',

@@ -12,6 +12,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:jiashu/data.dart';
+import 'package:jiashu/image_message.dart';
 import 'package:jiashu/main.dart';
 import 'package:jiashu/note_editor.dart';
 import 'package:jiashu/sync.dart';
@@ -25,6 +26,57 @@ class _UnusedStore extends Fake implements Store {
 }
 
 void main() {
+  testWidgets(
+    'Photo picker handles cancellation and previews the editable title before sending',
+    (tester) async {
+      const channel = MethodChannel('cn.jiashu/attachment');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (_) async => null);
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      expect(await PickedAttachment.pick(), isNull);
+      final png = File('test/fixtures/native-page.png').readAsBytesSync();
+      messenger.setMockMethodCallHandler(
+        channel,
+        (_) async => {'kind': 'image', 'name': '相册/春游.png', 'png': png},
+      );
+      final picked = await PickedAttachment.pick() as PickedPhoto;
+      expect(picked.title, '春游');
+      String? submitted;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => TextButton(
+              onPressed: () async {
+                submitted = await Navigator.of(context).push<String>(
+                  MaterialPageRoute(builder: (_) => PhotoPreview(picked)),
+                );
+              },
+              child: const Text('选图'),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('选图'));
+      await tester.pumpAndSettle();
+      expect(find.byType(Image), findsOneWidget);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(submitted, isNull);
+      await tester.tap(find.text('选图'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), ' ');
+      await tester.pump();
+      expect(
+        tester.widget<FilledButton>(find.byType(FilledButton)).onPressed,
+        isNull,
+      );
+      await tester.enterText(find.byType(TextField), ' 春游合照 ');
+      await tester.pump();
+      await tester.tap(find.text('发送'));
+      await tester.pumpAndSettle();
+      expect(submitted, '春游合照');
+    },
+  );
   testWidgets(
     'Edit a child page with pen, whiteout and text, and undo each change',
     (tester) async {
@@ -328,6 +380,88 @@ void main() {
     await tester.tap(find.text('周末计划'));
     await tester.pumpAndSettle();
     expect(find.text('妈妈开启 · ${timeLabel(41)}'), findsOneWidget);
+    final png = File('test/fixtures/native-page.png').readAsBytesSync();
+    const picker = MethodChannel('cn.jiashu/attachment');
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      picker,
+      (_) async => {'kind': 'image', 'name': '春游合影.png', 'png': png},
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        picker,
+        null,
+      ),
+    );
+    await tester.enterText(find.byType(TextField), '留给下条消息');
+    await tester.tap(find.byTooltip('选择图片或 PDF'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('发送'));
+    await tester.pumpAndSettle();
+    expect(find.text('春游合影').hitTestable(), findsOneWidget);
+    expect(find.text('留给下条消息'), findsOneWidget);
+    expect(find.byType(Image), findsNothing);
+    final picture = (await store.messages()).singleWhere(
+      (m) => m.source == '图片',
+    );
+    expect(picture.topicId, 'topic');
+    expect(picture.status, 'queued');
+    // Reproduce the report through the same chat button. A PDF gets a URI,
+    // never image bytes, and previewing it must not enqueue a message.
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final sample = File(
+      'test/fixtures/jiashu-original-check.pdf',
+    ).readAsBytesSync();
+    final beforePdf = (await store.messages()).length;
+    messenger.setMockMethodCallHandler(
+      picker,
+      (_) async => {
+        'kind': 'pdf',
+        'name': '两页练习.pdf',
+        'uri': 'content://documents/fixture',
+      },
+    );
+    const pdfChannel = MethodChannel('cn.jiashu/pdf');
+    final renderedPages = <int>[];
+    messenger.setMockMethodCallHandler(pdfChannel, (call) async {
+      switch (call.method) {
+        case 'cacheDir':
+          return temp.path;
+        case 'copyPicked':
+          expect(call.arguments['uri'], 'content://documents/fixture');
+          File(call.arguments['path']).writeAsBytesSync(sample);
+          return null;
+        case 'render':
+          expect(File(call.arguments['path']).readAsBytesSync(), sample);
+          renderedPages.add(call.arguments['index'] as int);
+          return {'pages': 2, 'png': png};
+      }
+      throw StateError(call.method);
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(pdfChannel, null));
+    await tester.tap(find.byTooltip('选择图片或 PDF'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    for (var i = 0; i < 100 && find.text('1/2').evaluate().isEmpty; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 10)),
+      );
+      await tester.pump();
+    }
+    expect(find.text('两页练习.pdf'), findsOneWidget);
+    expect(find.text('1/2'), findsOneWidget);
+    await tester.tap(find.byTooltip('下一页'));
+    await tester.pumpAndSettle();
+    expect(find.text('2/2'), findsOneWidget);
+    expect(renderedPages, [0, 1]);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect((await store.messages()).length, beforePdf);
+    expect(find.text('留给下条消息'), findsOneWidget);
+    await tester.tap(find.text('春游合影'));
+    await tester.pumpAndSettle();
+    expect(find.byType(Image), findsOneWidget);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('返回上一级话题'));
     await tester.pumpAndSettle();
     controller.jumpTo(1500);

@@ -41,7 +41,10 @@ class NoteTree {
           excluded++;
           continue;
         }
-        if (type != '0' && type != '12') continue;
+        if (type != '0' && type != '12' && type != '5') continue;
+        if (type == '5' && !(n['shared'] == false || n['shared'] == 0)) {
+          continue;
+        }
         if (type == '0' &&
             (!(n['shared'] == false || n['shared'] == 0) || depth >= 64)) {
           excluded++;

@@ -1,5 +1,6 @@
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:sqlite3/open.dart';
@@ -51,6 +52,7 @@ class TopicServer extends SchoolApi {
   Future<void> addNativeNote(
     Message m,
     String parent, {
+    Uint8List? pageImage,
     Future<void> Function()? checkpoint,
   }) async {
     await checkpoint?.call();
@@ -112,6 +114,40 @@ void main() {
   tearDown(() => db.close());
   Future<Message> remote(String id) async => (await store.messages())
       .singleWhere((m) => m.remoteId == id && !m.isUpdate);
+
+  test(
+    'PDF records are read-only chat messages; mixed types cannot confirm a pending send',
+    () async {
+      await engine.run();
+      final id = SyncEngine.newId(), pending = await engine.enqueue('不要误认');
+      server.records.addAll([
+        node(id, 'root', '妈妈：习题.pdf')..['type'] = 5,
+        node(pending, 'root', '爸爸：不要误认')..['type'] = '5',
+        node('shared', 'root', '共享文件', shared: true)..['type'] = 5,
+        node('outside', 'different', '别的目录')..['type'] = 5,
+      ]);
+      expect((await engine.run()).incoming, 1);
+      final pdf = await remote(id);
+      expect(pdf.isPdf, true);
+      expect(pdf.unread, true);
+      expect(pdf.canEdit, false);
+      expect((await store.get(pending))!.status, 'conflict');
+      expect(server.reads, isEmpty);
+      expect(server.noteWrites, 0);
+      await store.markMessageRead(pdf.id);
+      expect((await engine.run()).incoming, 0);
+      expect((await remote(id)).unread, false);
+      expect(
+        (await store.messages()).any(
+          (m) => ['shared', 'outside'].contains(m.remoteId),
+        ),
+        false,
+      );
+      await store.clearHistory();
+      await engine.run();
+      expect(await store.visibleMessages(), isEmpty);
+    },
+  );
 
   test(
     'Clearing all chats keeps topics usable and new replies visible',

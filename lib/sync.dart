@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:uuid/uuid.dart';
 import 'api.dart';
@@ -27,22 +28,60 @@ class SyncEngine {
     String body, {
     String topicId = '',
     bool topic = false,
+    Uint8List? photo,
   }) async {
     final id = newId();
     letterTitle(session.role, body);
-    await store.put(
-      Message(
-        id: id,
-        role: session.role,
-        text: body,
-        time: DateTime.now().millisecondsSinceEpoch,
-        status: 'queued',
-        kind: topic ? 'topic' : 'note',
-        topicId: topicId,
-        remoteId: topic ? id : NativeNote.fileId(id),
-      ),
+    final message = Message(
+      id: id,
+      role: session.role,
+      text: body,
+      time: DateTime.now().millisecondsSinceEpoch,
+      status: 'queued',
+      source: photo == null ? '云笔记' : '图片',
+      kind: topic ? 'topic' : 'note',
+      topicId: topicId,
+      remoteId: topic ? id : NativeNote.fileId(id),
     );
+    if (photo == null) {
+      await store.put(message);
+    } else {
+      if (topic || photo.isEmpty) throw const FormatException('请选择一张图片');
+      await store.putImage(message, photo);
+    }
     return id;
+  }
+
+  Future<({List<String> images, String digest})> _readContent(
+    SchoolApi api,
+    String fileId,
+    Message? local,
+  ) async {
+    if (local == null || local.source != '图片' || local.status == 'synced') {
+      return api.noteContent(fileId);
+    }
+    final resources = await api.noteResources(fileId);
+    final result = SchoolApi.pageContent(resources);
+    final body = resources.where((r) => '${r['resourceType']}' == '0');
+    if (result.images.length != 1 || body.length != 1) {
+      throw const ApiFailure('服务器图片正文与预览待核对');
+    }
+    final expected = md5
+        .convert(await store.outgoingImage(local.id))
+        .toString();
+    if ('${body.single['md5']}'.toLowerCase() != expected) {
+      throw const ApiFailure('服务器图片正文待核对');
+    }
+    final bytes = await api.client
+        .readBytes(
+          Uri.parse(result.images.single),
+          headers: {'Cache-Control': 'no-cache'},
+        )
+        .timeout(const Duration(seconds: 30));
+    if (md5.convert(bytes).toString() != expected) {
+      throw const ApiFailure('服务器图片待核对');
+    }
+    return result;
   }
 
   static String digest(String value) =>
@@ -168,6 +207,7 @@ class SyncEngine {
         await checkpoint();
         final fileId = '${n['fileId']}', title = '${n['fileName'] ?? ''}';
         final topic = '${n['type']}' == '0';
+        final pdf = '${n['type']}' == '5';
         final valid = parseLetter(title, fileId, topic: topic);
         var id = byRemote[fileId]?.id ?? valid?.legacyId ?? 'note:$fileId';
         // Distinct server objects may share a JS1 title. Never overwrite one
@@ -188,7 +228,8 @@ class SyncEngine {
                 valid?.body != old.text ||
                 '${n['parentId']}' !=
                     (old.topicId.isEmpty ? folder : old.topicId) ||
-                old.isTopic != topic)) {
+                old.isTopic != topic ||
+                old.isPdf != pdf)) {
           await store.put(old.withStatus('conflict'));
           continue;
         }
@@ -198,7 +239,14 @@ class SyncEngine {
         var bodyDigest = old?.bodyDigest ?? '';
         var checked = old?.resourceCheckedAt ?? 0;
         var resourceFailed = false;
+        if (pdf) {
+          images = [];
+          final url = Uri.tryParse('${n['fileUrl'] ?? ''}');
+          content = digest('$version|${url?.host}|${url?.path}');
+          bodyDigest = '';
+        }
         final needsPublication =
+            !pdf &&
             !topic &&
             '${n['version']}' == '0' &&
             valid != null &&
@@ -210,12 +258,14 @@ class SyncEngine {
         final changed =
             old == null || old.version != version || content.isEmpty;
         if (!topic &&
+            !pdf &&
             (needsPublication ||
+                (old?.source == '图片' && old?.status != 'synced') ||
                 changed ||
                 (now - checked >= 60000 && periodicBudget > 0))) {
           if (!changed) periodicBudget--;
           try {
-            final result = await api.noteContent(fileId);
+            final result = await _readContent(api, fileId, old);
             if (result.images.isEmpty) throw const ApiFailure('笔记页面尚未同步');
             images = result.images;
             content = digest('$title|${result.digest}');
@@ -242,13 +292,22 @@ class SyncEngine {
           Message(
             id: id,
             role: valid?.role ?? 'child',
+            source: pdf
+                ? 'PDF'
+                : old?.isPdf == true
+                ? '云笔记'
+                : old?.source ?? '云笔记',
             text: valid?.body ?? title,
             time:
                 DateTime.tryParse(
                   '${n['createTime']}',
                 )?.millisecondsSinceEpoch ??
                 now,
-            kind: topic ? 'topic' : 'note',
+            kind: topic
+                ? 'topic'
+                : pdf
+                ? 'pdf'
+                : 'note',
             remoteId: fileId,
             topicId: '${n['parentId']}' == folder ? '' : '${n['parentId']}',
             version: resourceFailed ? old?.version ?? '' : version,
@@ -352,7 +411,14 @@ class SyncEngine {
           if (m.isTopic) {
             await api.addFolder(fileId, target, letterTitle(m.role, m.text));
           } else {
-            await api.addNativeNote(m, target, checkpoint: checkpoint);
+            await api.addNativeNote(
+              m,
+              target,
+              pageImage: m.source == '图片'
+                  ? await store.outgoingImage(m.id)
+                  : null,
+              checkpoint: checkpoint,
+            );
           }
           notes = await api.allNotes();
           tree = NoteTree(notes, folder, hiddenFolders: hiddenFolders);
@@ -363,7 +429,7 @@ class SyncEngine {
               n['fileName'] != letterTitle(m.role, m.text)) {
             throw const ApiFailure('发送结果待核对，暂未确认服务器保存');
           }
-          final result = m.isTopic ? null : await api.noteContent(fileId);
+          final result = m.isTopic ? null : await _readContent(api, fileId, m);
           if (result != null && result.images.isEmpty) {
             throw const ApiFailure('笔记已登记，页面资源待核对');
           }
@@ -375,6 +441,7 @@ class SyncEngine {
             Message(
               id: m.id,
               role: m.role,
+              source: m.source,
               text: m.text,
               time: m.time,
               kind: m.kind,

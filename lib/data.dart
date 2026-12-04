@@ -193,6 +193,7 @@ class Message {
   bool get canEdit =>
       kind == 'note' && !deleted && status == 'synced' && images.isNotEmpty;
   bool get isTopic => kind == 'topic';
+  bool get isPdf => kind == 'pdf';
   bool get isUpdate => kind == 'update';
   Message withStatus(String value) => Message(
     id: id,
@@ -271,7 +272,7 @@ class Store {
   static Future<Store> open(String account) async {
     final db = await openDatabase(
       p.join(await getDatabasesPath(), 'jiashu.db'),
-      version: 4,
+      version: 5,
       onCreate: (db, v) async {
         await db.execute(
           'CREATE TABLE messages(account TEXT,id TEXT,role TEXT,body TEXT,time INTEGER,status TEXT,source TEXT,version TEXT,unread INTEGER,images TEXT,PRIMARY KEY(account,id))',
@@ -285,6 +286,7 @@ class Store {
         if (old < 2) await upgradeTopics(db);
         if (old == 2) await upgradeRevisions(db);
         if (old >= 2 && old < 4) await createPageEdits(db);
+        if (old >= 2 && old < 5) await createOutgoingImages(db);
       },
     );
     return Store(db, account);
@@ -307,7 +309,26 @@ class Store {
     );
     await upgradeRevisions(db);
     await createPageEdits(db);
+    await createOutgoingImages(db);
   }
+
+  static Future<void> createOutgoingImages(DatabaseExecutor db) => db.execute(
+    'CREATE TABLE outgoing_images(account TEXT NOT NULL, id TEXT NOT NULL, png BLOB NOT NULL, PRIMARY KEY(account,id))',
+  );
+
+  Future<void> putImage(Message message, Uint8List png) =>
+      db.transaction((tx) async {
+        await tx.insert('messages', message.row(account));
+        await tx.insert('outgoing_images', {
+          'account': account,
+          'id': message.id,
+          'png': png,
+        });
+      });
+
+  Future<Uint8List> outgoingImage(String id) => db.transaction(
+    (tx) => _readPng(tx, 'outgoing_images WHERE account=? AND id=?', id),
+  );
 
   static Future<void> upgradeRevisions(DatabaseExecutor db) => db.execute(
     "ALTER TABLE messages ADD COLUMN bodyDigest TEXT NOT NULL DEFAULT ''",
@@ -367,13 +388,20 @@ class Store {
   }
 
   // A full-resolution PNG can exceed Android's SQLite CursorWindow size.
-  Future<Uint8List> pageBytes(DatabaseExecutor tx, String revision) async {
+  Future<Uint8List> pageBytes(DatabaseExecutor tx, String revision) =>
+      _readPng(tx, 'page_edits WHERE account=? AND revision=?', revision);
+
+  Future<Uint8List> _readPng(
+    DatabaseExecutor tx,
+    String source,
+    String id,
+  ) async {
     final result = BytesBuilder(copy: false);
     const chunk = 512 * 1024;
     while (true) {
       final rows = await tx.rawQuery(
-        'SELECT substr(png,?,?) AS bytes FROM page_edits WHERE account=? AND revision=?',
-        [result.length + 1, chunk, account, revision],
+        'SELECT substr(png,?,?) AS bytes FROM $source',
+        [result.length + 1, chunk, account, id],
       );
       final bytes = rows.single['bytes'] as Uint8List;
       result.add(bytes);
@@ -470,6 +498,11 @@ class Store {
     try {
       await db.transaction((tx) async {
         await tx.delete('page_edits', where: 'account=?', whereArgs: [account]);
+        await tx.delete(
+          'outgoing_images',
+          where: 'account=?',
+          whereArgs: [account],
+        );
         await tx.rawInsert(
           """
           INSERT OR IGNORE INTO settings(account,k,v)
@@ -482,7 +515,7 @@ class Store {
           """
           INSERT OR IGNORE INTO settings(account,k,v)
           SELECT account,'hide:remote:' || remoteId,'1' FROM messages
-          WHERE account=? AND kind='note' AND remoteId!=''
+          WHERE account=? AND kind IN ('note','pdf') AND remoteId!=''
         """,
           [account],
         );
@@ -574,6 +607,11 @@ class Store {
         }
         for (final child in selected) {
           await tx.delete(
+            'outgoing_images',
+            where: 'account=? AND id=?',
+            whereArgs: [account, child.id],
+          );
+          await tx.delete(
             'page_edits',
             where: 'account=? AND noteId=?',
             whereArgs: [account, child.id],
@@ -627,13 +665,20 @@ class Store {
         m.role != readerRole &&
         !baseline &&
         !m.deleted &&
-        (old == null || (changed && m.isTopic));
+        (old == null || (changed && (m.isTopic || m.isPdf)));
     final row = m.row(account);
     row['unread'] = m.role != readerRole && (notify || old?.unread == true)
         ? 1
         : 0;
     row['edited'] = changed || old?.edited == true ? 1 : 0;
     if (old != null) row['time'] = old.time;
+    if (m.source == '图片' && m.status == 'synced' && old?.status != 'synced') {
+      await tx.delete(
+        'outgoing_images',
+        where: 'account=? AND id=?',
+        whereArgs: [account, m.id],
+      );
+    }
     await tx.insert(
       'messages',
       row,

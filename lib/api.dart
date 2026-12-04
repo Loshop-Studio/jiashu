@@ -326,6 +326,7 @@ class SchoolApi {
   Future<void> addNativeNote(
     Message message,
     String parent, {
+    Uint8List? pageImage,
     Future<void> Function()? checkpoint,
   }) async {
     final now = DateTime.now();
@@ -333,7 +334,7 @@ class SchoolApi {
       session.userId,
       message,
       now,
-      pageImage: await pageRenderer?.call(message),
+      pageImage: pageImage ?? await pageRenderer?.call(message),
     );
     final root = await uploadPage(plan, now, checkpoint: checkpoint);
     await checkpoint?.call();

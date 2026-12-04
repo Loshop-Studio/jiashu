@@ -5,7 +5,9 @@ import 'package:flutter_background_service/flutter_background_service.dart';
 import 'alerts.dart';
 import 'api.dart';
 import 'data.dart';
+import 'image_message.dart';
 import 'note_editor.dart';
+import 'pdf_reader.dart';
 import 'protocol.dart';
 import 'sync.dart';
 import 'topics.dart';
@@ -399,6 +401,7 @@ class ChatPage extends StatefulWidget {
 class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   final noteChanges = ValueNotifier<int>(0);
   bool syncAfterSave = false;
+  bool choosingAttachment = false;
   Store? store;
   final composer = TextEditingController(),
       scroll = ScrollController(keepScrollOffset: false);
@@ -683,6 +686,55 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           context,
         ).showSnackBar(SnackBar(content: Text(safeError(e))));
       }
+    }
+  }
+
+  Future<void> pickAttachment() async {
+    if (!canSend || choosingAttachment) return;
+    final target = topicId;
+    setState(() => choosingAttachment = true);
+    try {
+      final attachment = await PickedAttachment.pick();
+      if (!mounted || !active || attachment == null) return;
+      if (attachment is PickedPdf) {
+        await Navigator.of(context).push<void>(
+          MaterialPageRoute(
+            builder: (_) =>
+                PdfReader.local(title: attachment.title, uri: attachment.uri),
+          ),
+        );
+        return;
+      }
+      final photo = attachment as PickedPhoto;
+      final title = await Navigator.of(
+        context,
+      ).push<String>(MaterialPageRoute(builder: (_) => PhotoPreview(photo)));
+      if (!mounted || !active || title == null) return;
+      await SyncEngine(
+        session,
+        store!,
+      ).enqueue(title, topicId: target, photo: photo.png);
+      if (!mounted || !active) return;
+      await refresh();
+      if (!mounted || !active) return;
+      if (topicId == target) scrollBottom();
+      if (syncing) {
+        syncAfterSave = true;
+      } else {
+        unawaited(sync());
+      }
+    } catch (e) {
+      if (mounted && active) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              e is PlatformException ? e.message ?? '无法读取所选文件' : safeError(e),
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => choosingAttachment = false);
     }
   }
 
@@ -1053,6 +1105,13 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
               padding: const EdgeInsets.fromLTRB(18, 8, 18, 4),
               child: Row(
                 children: [
+                  IconButton(
+                    tooltip: '选择图片或 PDF',
+                    onPressed: canSend && !choosingAttachment
+                        ? pickAttachment
+                        : null,
+                    icon: const Icon(Icons.add),
+                  ),
                   Expanded(
                     child: TextField(
                       enabled: canSend,
@@ -1200,14 +1259,54 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   }
 
   Future<void> readNote(Message note, Message message) async {
-    final current = await store!.get(note.id);
+    var current = await store!.get(note.id);
+    if (!mounted || !active || current == null) return;
+    if (current.isPdf) {
+      final pdf = current;
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (_) => PdfReader(
+            note: pdf,
+            store: store!,
+            session: session,
+            onRead: message.unread ? () => markMessageRead(message) : null,
+          ),
+        ),
+      );
+      return;
+    }
+    if (current.source == '图片' && current.status != 'synced') {
+      Uint8List? bytes;
+      try {
+        bytes = await store!.outgoingImage(current.id);
+      } on StateError {
+        // Sync can finish between the message query and the image query.
+      }
+      if (!mounted || !active) return;
+      if (bytes != null) {
+        final image = bytes, title = current.text;
+        await Navigator.of(context).push<void>(
+          MaterialPageRoute(
+            builder: (_) => Scaffold(
+              appBar: AppBar(title: Text(title)),
+              body: Center(
+                child: InteractiveViewer(child: Image.memory(image)),
+              ),
+            ),
+          ),
+        );
+        return;
+      }
+      current = await store!.get(note.id);
+    }
     if (!mounted || !active || current == null || current.images.isEmpty) {
       return;
     }
+    final readable = current;
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
         builder: (_) => _NoteReader(
-          note: current,
+          note: readable,
           store: store!,
           changes: noteChanges,
           editPage: editPage,
@@ -1265,7 +1364,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
               .firstOrNull
         : null;
     final page = original ?? m;
-    final VoidCallback? read = page.images.isEmpty
+    final VoidCallback? read =
+        page.images.isEmpty && page.source != '图片' && !page.isPdf
         ? null
         : () => readNote(page, m);
     final mine = m.role == session.role, child = m.role == 'child';
@@ -1325,7 +1425,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                       }
                     },
                     itemBuilder: (_) => [
-                      if (page.images.isNotEmpty)
+                      if (read != null)
                         const PopupMenuItem(
                           value: 'view',
                           child: Text('查看笔记正文'),
