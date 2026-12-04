@@ -183,7 +183,13 @@ void main() {
     await http.runWithClient(() async {
       await tester.pumpWidget(
         MaterialApp(
-          home: NoteEditor(store: store, note: note, pageIndex: 0),
+          home: NoteEditor(
+            store: store,
+            note: note,
+            pageIndex: 0,
+            editorRole: session.role,
+            now: () => DateTime.utc(2026, 12, 4, 9, 48),
+          ),
         ),
       );
     }, () => server.api(session).client);
@@ -230,22 +236,40 @@ void main() {
     final savedPixels = server.objects[Uri.parse(reopened.images.single).path]!;
     expect(savedPixels, pending.bytes);
     expect((await restarted.localPage(reopened, 0))!.pending, isFalse);
-    final rgba = await tester.runAsync(() async {
+    final inspect = await tester.runAsync(() async {
       final codec = await ui.instantiateImageCodec(savedPixels);
       final frame = await codec.getNextFrame();
       final data = (await frame.image.toByteData())!;
-      final center =
-          (frame.image.width * (frame.image.height ~/ 2) +
-              frame.image.width ~/ 2) *
-          4;
-      final pixel = data.buffer
-          .asUint8List(data.offsetInBytes + center, 4)
-          .toList();
+      final raw = data.buffer.asUint8List(
+        data.offsetInBytes,
+        data.lengthInBytes,
+      );
+      final width = frame.image.width, height = frame.image.height;
+      final center = (width * (height ~/ 2) + width ~/ 2) * 4;
+      final pixel = raw.sublist(center, center + 4).toList();
+      var stampInkPixels = 0;
+      for (var y = 2060; y < height; y++) {
+        for (var x = 140; x < 1400; x++) {
+          final i = (y * width + x) * 4;
+          if (raw[i] < 120 && raw[i + 1] < 120 && raw[i + 2] < 120) {
+            stampInkPixels++;
+          }
+        }
+      }
       frame.image.dispose();
       codec.dispose();
-      return pixel;
+      return (pixel: pixel, stampInkPixels: stampInkPixels);
     });
-    expect(rgba, [0, 0, 0, 255]);
+    expect(inspect!.pixel, [0, 0, 0, 255]);
+    expect(inspect.stampInkPixels, greaterThan(50));
+    expect(
+      NoteEditor.editStampText('dad', DateTime.utc(2026, 12, 4, 9, 48)),
+      '修改：爸爸 · 2026-12-04 17:48（北京时间）',
+    );
+    expect(
+      NoteEditor.editStampText('mom', DateTime.utc(2026, 12, 4, 16, 5)),
+      '修改：妈妈 · 2026-12-05 00:05（北京时间）',
+    );
     await tester.pumpWidget(const SizedBox());
   });
 

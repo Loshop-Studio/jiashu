@@ -1,0 +1,13 @@
+services:
+  wechat-zhongyu-notes:
+    build:
+      context: ..
+      dockerfile: wechat_server/Dockerfile
+    container_name: wechat-zhongyu-notes
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${LISTEN_PORT:-80}:8000"
+    volumes:
+      - ./data:/app/data
