@@ -22,7 +22,9 @@ from .zhongyu import (
     ZhongyuClient,
     ZhongyuError,
     ZhongyuSession,
+    display_signature,
     format_jiashu_title,
+    normalize_role_value,
 )
 
 logger = logging.getLogger(__name__)
@@ -89,7 +91,7 @@ class WeChatNoteService:
         if not openid:
             raise ValueError("绑定链接已失效或已使用，请回到公众号重新发送「绑定」")
 
-        clean_role = "mom" if role == "mom" else "dad"
+        clean_role = normalize_role_value(role)
         clean_folder = re.sub(r"[\r\n\x00-\x1f]+", " ", folder_name).strip() or self.settings.default_folder_name
         if len(clean_folder) > 40:
             raise ValueError("目标目录名称不能超过 40 个字符")
@@ -166,7 +168,7 @@ class WeChatNoteService:
                 "1. 发送「绑定」获取专属网页链接，绑定中育学生账号\n"
                 "2. 绑定后直接发【文字】或【图片】，自动在云笔记新建笔记（默认写入「家书」目录，兼容家书 App）\n"
                 "3. 发送「目录 名称」切换目标文件夹（如：目录 家书）\n"
-                "4. 发送「署名 爸爸」或「署名 妈妈」切换署名\n"
+                "4. 发送「署名 名称」切换署名（如：署名 爸爸 / 署名 妈妈 / 署名 爷爷）\n"
                 "5. 发送「状态」查看绑定信息与最近一条笔记结果\n"
                 "6. 发送「解绑」清除账号绑定"
             )
@@ -196,11 +198,13 @@ class WeChatNoteService:
             binding = self.db.get_binding(openid)
             if not binding:
                 return "请先发送「绑定」绑定中育账号。"
-            who = re.sub(r"^署名[\s:：]+", "", text).strip()
-            if who not in ("爸爸", "妈妈"):
-                return "目前仅支持「署名 爸爸」或「署名 妈妈」。"
-            self.db.update_binding_role(openid, "mom" if who == "妈妈" else "dad")
-            return f"已将署名切换为「{who}」。"
+            raw_who = re.sub(r"^署名[\s:：]+", "", text).strip()
+            clean_who = re.sub(r"[\r\n\x00-\x1f:：]+", "", raw_who).strip()
+            if not clean_who or len(clean_who) > 10:
+                return "署名需为 1–10 个字符，例如：署名 爸爸、署名 妈妈、署名 爷爷。"
+            stored_role = normalize_role_value(clean_who)
+            self.db.update_binding_role(openid, stored_role)
+            return f"已将署名切换为「{display_signature(stored_role)}」，后续发送的笔记标题和正文都会带上该署名。"
 
         return None
 
@@ -210,7 +214,7 @@ class WeChatNoteService:
             link = self.create_bind_link(openid)
             return f"当前未绑定中育账号。\n请点击链接绑定：\n{link}"
 
-        who = "妈妈" if binding.role == "mom" else "爸爸"
+        who = display_signature(binding.role)
         status_text = "正常" if binding.status == "active" else f"需重新绑定（{binding.error_message or binding.status}）"
         lines = [
             f"学校代码：{binding.school_code}",

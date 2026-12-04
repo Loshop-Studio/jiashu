@@ -41,7 +41,9 @@ def test_notes_codec_matches_official_test_vector() -> None:
 
 def test_format_jiashu_title_compatible_with_android_app() -> None:
     assert format_jiashu_title("dad", "周六想去哪里？") == "爸爸：周六想去哪里？"
+    assert format_jiashu_title("dad", "爸爸：周六想去哪里？") == "爸爸：周六想去哪里？"
     assert format_jiashu_title("mom", "第一行\n第二行") == "妈妈：第一行 第二行"
+    assert format_jiashu_title("爷爷", "天冷多穿衣") == "爷爷：天冷多穿衣"
     long_title = format_jiashu_title("dad", "一" * 80)
     assert long_title.startswith("爸爸：")
     assert len(long_title) == 3 + 60

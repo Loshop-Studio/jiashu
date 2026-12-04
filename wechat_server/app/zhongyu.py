@@ -179,13 +179,44 @@ def load_native_templates(assets_dir: Path) -> dict[str, bytes]:
     return blobs
 
 
+def display_signature(role: str | None) -> str:
+    """Resolve stored role/signature to display name.
+
+    Supports Android Jiashu presets ('dad' -> '爸爸', 'mom' -> '妈妈') as well as
+    arbitrary custom signatures (e.g. '爷爷', '外婆').
+    """
+    raw = re.sub(r"[\r\n\x00-\x1f:：]+", "", (role or "")).strip()
+    if not raw or raw == "dad":
+        return "爸爸"
+    if raw == "mom":
+        return "妈妈"
+    return raw[:10]
+
+
+def normalize_role_value(raw: str | None) -> str:
+    """Normalize user-provided role/signature for storage."""
+    clean = re.sub(r"[\r\n\x00-\x1f:：]+", "", (raw or "")).strip()
+    if not clean or clean in ("dad", "爸爸"):
+        return "dad"
+    if clean in ("mom", "妈妈"):
+        return "mom"
+    return clean[:10]
+
+
 def format_jiashu_title(role: str, text: str, max_body_len: int = 60) -> str:
     """Format note title compatible with Android Jiashu app's parseLetter().
 
     Android Jiashu expects `爸爸：<1..60 chars single-line>` or `妈妈：<1..60 chars single-line>`.
+    Also supports custom signatures like `爷爷：<正文>`.
     """
-    prefix = "妈妈" if role == "mom" else "爸爸"
+    prefix = display_signature(role)
     single = re.sub(r"[\r\n\x00-\x1f]+", " ", text).strip()
+    # Avoid doubling prefix if the user already started their message with `<署名>：`
+    for sep in ("：", ":"):
+        lead = f"{prefix}{sep}"
+        if single.startswith(lead) and single[len(lead) :].strip():
+            single = single[len(lead) :].strip()
+            break
     if not single:
         single = "微信消息"
     if len(single) > max_body_len:

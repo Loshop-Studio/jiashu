@@ -141,12 +141,19 @@ def test_wechat_verify_and_full_bind_then_create_note_flow(tmp_path: Path) -> No
     assert "已新建中育云笔记" in dup_reply
     assert len(fake_zy.created_notes) == 1
 
-    # 6. Switch role & folder commands
+    # 6. Switch role (preset & custom) and folder commands
     assert "爸爸" in _post_wechat_text(client, "openid_1", "署名 爸爸", "1003")
+    assert "爷爷" in _post_wechat_text(client, "openid_1", "署名 爷爷", "1003b")
     assert "语文" in _post_wechat_text(client, "openid_1", "目录 语文", "1004")
     status_reply = _post_wechat_text(client, "openid_1", "状态", "1005")
     assert "目标目录：语文" in status_reply
-    assert "当前署名：爸爸" in status_reply
+    assert "当前署名：爷爷" in status_reply
+
+    # 7. Health endpoint reports CJK font status
+    health = client.get("/health").json()
+    assert health["status"] == "ok"
+    assert health["cjk_font_ok"] is True
+    assert health["cjk_font"] is not None
 
 
 def test_slow_note_falls_back_before_wechat_5s_timeout(tmp_path: Path) -> None:

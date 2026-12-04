@@ -10,6 +10,7 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 from .config import Settings
 from .crypto import SecretBox
 from .db import Database
+from .renderer import detect_cjk_font
 from .service import WeChatNoteService
 from .wechat import (
     WeChatCrypto,
@@ -19,7 +20,7 @@ from .wechat import (
     parse_message_xml,
     verify_signature,
 )
-from .zhongyu import HttpConfirmationRequired, ZhongyuClient, ZhongyuError
+from .zhongyu import HttpConfirmationRequired, ZhongyuClient, ZhongyuError, display_signature
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -50,8 +51,10 @@ def _render_bind_page(
     if not show_form:
         form_block = ""
     else:
-        dad_checked = "checked" if role != "mom" else ""
+        is_custom_role = role not in ("dad", "mom", "")
+        dad_checked = "checked" if role in ("dad", "") else ""
         mom_checked = "checked" if role == "mom" else ""
+        custom_role_val = role if is_custom_role else ""
         http_checked = "checked" if allow_http else ""
         form_block = f"""
         <form method="post" action="/bind">
@@ -72,11 +75,16 @@ def _render_bind_page(
                    placeholder="密码将加密保存，仅用于同步笔记" />
           </div>
           <div class="field">
-            <label>署名（与「家书」App 保持一致）</label>
+            <label>署名（显示在笔记标题和正文开头）</label>
             <div class="radio-group">
               <label class="radio-label"><input type="radio" name="role" value="dad" {dad_checked} /> 爸爸</label>
               <label class="radio-label"><input type="radio" name="role" value="mom" {mom_checked} /> 妈妈</label>
             </div>
+            <input id="custom_role" name="custom_role" type="text" maxlength="10"
+                   style="margin-top: 8px;"
+                   placeholder="或填写其他署名（如：爷爷、外婆；留空则使用上方选项）"
+                   value="{html.escape(custom_role_val)}" />
+            <div class="hint">选择「爸爸」或「妈妈」可与 Android 家书 App 保持完全兼容；也可发「署名 名称」随时修改。</div>
           </div>
           <div class="field">
             <label for="folder_name">默认保存目录</label>
@@ -117,8 +125,13 @@ def create_app(
     app.state.service = service
 
     @app.get("/health")
-    async def health() -> dict[str, str]:
-        return {"status": "ok"}
+    async def health() -> dict[str, object]:
+        font_info = detect_cjk_font(cfg.font_path)
+        return {
+            "status": "ok",
+            "cjk_font_ok": font_info is not None,
+            "cjk_font": font_info[0] if font_info else None,
+        }
 
     @app.get("/wechat", response_class=PlainTextResponse)
     async def wechat_verify(
@@ -204,18 +217,20 @@ def create_app(
         username: str = Form(""),
         password: str = Form(""),
         role: str = Form("dad"),
+        custom_role: str = Form(""),
         folder_name: str = Form(""),
         allow_http: str = Form(""),
     ) -> HTMLResponse:
         is_allow_http = allow_http == "1"
         target_folder = folder_name.strip() or cfg.default_folder_name
+        chosen_role = custom_role.strip() or role
         try:
             binding = await service.complete_binding(
                 token=token,
                 school_code=school_code,
                 username=username,
                 password=password,
-                role=role,
+                role=chosen_role,
                 folder_name=target_folder,
                 allow_http=is_allow_http,
             )
@@ -225,7 +240,7 @@ def create_app(
                     token=token,
                     school_code=school_code,
                     username=username,
-                    role=role,
+                    role=chosen_role,
                     folder_name=target_folder,
                     allow_http=False,
                     error=str(exc),
@@ -238,7 +253,7 @@ def create_app(
                     token=token,
                     school_code=school_code,
                     username=username,
-                    role=role,
+                    role=chosen_role,
                     folder_name=target_folder,
                     allow_http=is_allow_http,
                     error=str(exc),
@@ -246,7 +261,7 @@ def create_app(
                 status_code=400,
             )
 
-        who = "妈妈" if binding.role == "mom" else "爸爸"
+        who = display_signature(binding.role)
         return HTMLResponse(
             _render_bind_page(
                 success=(
