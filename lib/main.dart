@@ -1241,7 +1241,12 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   Future<Message?> editPage(Message note, int index) async {
     final saved = await Navigator.of(context).push<bool>(
       MaterialPageRoute(
-        builder: (_) => NoteEditor(store: store!, note: note, pageIndex: index),
+        builder: (_) => NoteEditor(
+          store: store!,
+          note: note,
+          pageIndex: index,
+          editorRole: session.role,
+        ),
       ),
     );
     if (saved == true && mounted && active) {

@@ -16,9 +16,11 @@ class _Mark {
 
 class _PagePainter extends CustomPainter {
   static const sheet = Size(480, 546);
+  static const stampTop = 514.0;
   final ui.Image image;
   final List<_Mark> marks;
-  _PagePainter(this.image, this.marks);
+  final String? editStamp;
+  _PagePainter(this.image, this.marks, {this.editStamp});
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -56,6 +58,40 @@ class _PagePainter extends CustomPainter {
         }
       }
     }
+    if (editStamp != null && editStamp!.isNotEmpty) {
+      final strip = Rect.fromLTWH(
+        0,
+        stampTop,
+        sheet.width,
+        sheet.height - stampTop,
+      );
+      canvas.drawRect(strip, Paint()..color = const Color(0xFFFFFDF6));
+      canvas.drawLine(
+        Offset(0, stampTop),
+        Offset(sheet.width, stampTop),
+        Paint()
+          ..color = const Color(0xFFDCE3DD)
+          ..strokeWidth = 0.75,
+      );
+      final stampPainter = TextPainter(
+        text: TextSpan(
+          text: editStamp,
+          style: const TextStyle(
+            color: Color(0xFF243F34),
+            fontSize: 9.5,
+            height: 1.2,
+            fontFamily: 'sans-serif',
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+        locale: const Locale('zh', 'CN'),
+        maxLines: 1,
+        ellipsis: '…',
+      )..layout(maxWidth: sheet.width - 70);
+      final dy = stampTop + (strip.height - stampPainter.height) / 2;
+      stampPainter.paint(canvas, Offset(35, dy));
+      stampPainter.dispose();
+    }
     canvas.restore();
   }
 
@@ -67,12 +103,24 @@ class NoteEditor extends StatefulWidget {
   final Store store;
   final Message note;
   final int pageIndex;
+  final String editorRole;
+  final DateTime Function()? now;
   const NoteEditor({
     super.key,
     required this.store,
     required this.note,
     required this.pageIndex,
+    this.editorRole = 'dad',
+    this.now,
   });
+
+  static String editStampText(String role, DateTime instant) {
+    final who = role == 'mom' ? '妈妈' : '爸爸';
+    final beijing = instant.toUtc().add(const Duration(hours: 8));
+    final time = beijing.toIso8601String().substring(0, 16).replaceAll('T', ' ');
+    return '修改：$who · $time（北京时间）';
+  }
+
   @override
   State<NoteEditor> createState() => _NoteEditorState();
 }
@@ -160,10 +208,15 @@ class _NoteEditorState extends State<NoteEditor> {
       error = null;
     });
     try {
+      final stamp = NoteEditor.editStampText(
+        widget.editorRole,
+        (widget.now ?? DateTime.now)(),
+      );
       final recorder = ui.PictureRecorder();
       _PagePainter(
         image!,
         marks,
+        editStamp: stamp,
       ).paint(Canvas(recorder), const Size(1920, 2184));
       final picture = recorder.endRecording();
       try {
@@ -256,7 +309,16 @@ class _NoteEditorState extends State<NoteEditor> {
                                       ),
                                     ),
                               child: CustomPaint(
-                                painter: _PagePainter(image!, marks),
+                                painter: _PagePainter(
+                                  image!,
+                                  marks,
+                                  editStamp: marks.isNotEmpty
+                                      ? NoteEditor.editStampText(
+                                          widget.editorRole,
+                                          (widget.now ?? DateTime.now)(),
+                                        )
+                                      : null,
+                                ),
                                 size: Size.infinite,
                               ),
                             );
