@@ -1,2 +1,4 @@
 assets/native_note/**/*.bin binary
 assets/native_note/*.bin binary
+install.sh text eol=lf
+tool/test_install.sh text eol=lf
