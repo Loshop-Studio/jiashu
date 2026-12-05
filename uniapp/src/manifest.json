@@ -1,0 +1,23 @@
+{
+  "name": "家书",
+  "appid": "",
+  "versionName": "0.1.0",
+  "versionCode": "1",
+  "vueVersion": "3",
+  "app-plus": {
+    "usingComponents": true,
+    "distribute": {
+      "ios": {
+        "privacyDescription": {
+          "NSPhotoLibraryUsageDescription": "选择照片发送给孩子"
+        }
+      }
+    }
+  },
+  "h5": {
+    "title": "家书",
+    "router": {
+      "mode": "hash"
+    }
+  }
+}

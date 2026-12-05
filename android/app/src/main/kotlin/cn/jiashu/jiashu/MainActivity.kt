@@ -26,6 +26,27 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "cn.jiashu/update")
+            .setMethodCallHandler { call, result ->
+                try {
+                    when (call.method) {
+                        "installed" -> {
+                            val info = packageManager.getPackageInfo(packageName, 0)
+                            result.success(mapOf("code" to info.versionCode, "name" to info.versionName,
+                                "arm64" to android.os.Build.SUPPORTED_ABIS.contains("arm64-v8a")))
+                        }
+                        "open" -> {
+                            val url = call.arguments as String
+                            require(url.startsWith("https://github.com/nickfox395/jiashu/releases/download/"))
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            result.success(null)
+                        }
+                        else -> result.notImplemented()
+                    }
+                } catch (e: Exception) {
+                    result.error("update", "无法打开更新", null)
+                }
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "cn.jiashu/pdf")
             .setMethodCallHandler { call, result ->
                 when (call.method) {

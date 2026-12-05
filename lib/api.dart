@@ -327,6 +327,7 @@ class SchoolApi {
     Message message,
     String parent, {
     Uint8List? pageImage,
+    Future<void> Function()? validateDestination,
     Future<void> Function()? checkpoint,
   }) async {
     final now = DateTime.now();
@@ -337,6 +338,7 @@ class SchoolApi {
       pageImage: pageImage ?? await pageRenderer?.call(message),
     );
     final root = await uploadPage(plan, now, checkpoint: checkpoint);
+    await validateDestination?.call();
     await checkpoint?.call();
     await call(
       '/CloudNotes/api/Resources/AddOrUpdate',

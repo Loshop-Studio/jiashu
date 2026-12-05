@@ -1,0 +1,8 @@
+**
+!assets/native_note/**
+!wechat_server/mobile-requirements.txt
+!wechat_server/app/__init__.py
+!wechat_server/app/mobile.py
+!wechat_server/app/zhongyu.py
+!wechat_server/app/renderer.py
+!uniapp/dist/build/h5/**

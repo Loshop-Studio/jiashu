@@ -9,6 +9,7 @@ import 'native_note.dart';
 import 'note_edit.dart';
 import 'auth.dart';
 import 'topics.dart';
+import 'role_folder.dart';
 
 class SyncResult {
   final int incoming;
@@ -31,6 +32,7 @@ class SyncEngine {
     Uint8List? photo,
   }) async {
     final id = newId();
+    if (photo != null) body = photoTitle;
     letterTitle(session.role, body);
     final message = Message(
       id: id,
@@ -114,44 +116,9 @@ class SyncEngine {
     try {
       var notes = await api.allNotes();
       if (isActive?.call() == false) return const SyncResult(0, '同步已停止');
-      var folder = await store.setting('folder') ?? '';
-      if (folder.isEmpty) {
-        // Only adopt an exact dedicated root; never wander through unrelated notebooks.
-        final candidates = notes.where(
-          (n) =>
-              '${n['type']}' == '0' &&
-              '${n['parentId']}' == '0' &&
-              n['fileName'] == '家书',
-        );
-        if (candidates.length > 1) {
-          throw const ApiFailure('发现多个家书目录，请在官方 App 中整理为一个后重试');
-        }
-        folder = candidates.isNotEmpty
-            ? '${candidates.first['fileId']}'
-            : const Uuid()
-                  .v5(Namespace.url.value, 'jiashu:v1:${session.account}')
-                  .replaceAll('-', '');
-        await store.set(
-          'folder',
-          folder,
-        ); // Persist before sending so retries use the same ID.
-      }
-      if (!notes.any((n) => '${n['fileId']}' == folder)) {
-        if (await store.setting('folderVerified') == '1') {
-          throw const ApiFailure('家书目录已被移走或删除，请在云笔记恢复后重试');
-        }
-        await checkpoint();
-        await api.addFolder(folder, '0', '家书');
-        notes = await api.allNotes();
-      }
-      final roots = notes.where(
-        (n) =>
-            '${n['fileId']}' == folder &&
-            '${n['type']}' == '0' &&
-            (n['shared'] == false || n['shared'] == 0),
-      );
-      if (roots.length != 1) throw const ApiFailure('未能确认家书私有目录');
-      await store.set('folderVerified', '1');
+      final scope = await ensureRoleFolder(api, store, notes, checkpoint);
+      notes = scope.notes;
+      final folder = scope.id;
       final hidden = await store.hiddenMessages();
       final hiddenFolders = hidden
           .where((key) => key.startsWith('hide:topic:'))
@@ -189,6 +156,17 @@ class SyncEngine {
       }
       final baseline = await store.setting('treeBaseline') != '1';
       final previous = await store.messages();
+      // Defer routine checks of unchanged notes while a new photo is waiting.
+      // Changed notes and outstanding upload confirmations are still checked.
+      if (previous.any(
+        (m) =>
+            m.source == '图片' &&
+            m.status == 'queued' &&
+            !Store.isHidden(m, hidden) &&
+            !tree.nodes.containsKey(m.remoteId),
+      )) {
+        periodicBudget = 0;
+      }
       final byRemote = {
         for (final m in previous.where(
           (m) => m.remoteId.isNotEmpty && !m.isUpdate,
@@ -345,7 +323,7 @@ class SyncEngine {
                 remoteId(p) == target &&
                 (p.deleted || p.status == 'conflict'),
           );
-          if (targetBlocked) {
+          if (m.role != session.role || targetBlocked) {
             await store.put(m.withStatus('conflict'));
             pending.remove(m);
             progressed = true;
@@ -408,12 +386,28 @@ class SyncEngine {
               'remoteId': fileId,
             }),
           );
+          Future<void> validateDestination() async {
+            final latest = await api.allNotes(includeRecycled: true);
+            verifyRoleFolder(latest, session, folder);
+            if (!NoteTree(
+                  latest,
+                  folder,
+                  hiddenFolders: hiddenFolders,
+                ).folders.contains(target) ||
+                latest.any((n) => n['fileId'] == fileId)) {
+              throw const ApiFailure('目标目录或发送结果已变化，请重新同步');
+            }
+            await checkpoint();
+          }
+
           if (m.isTopic) {
+            await validateDestination();
             await api.addFolder(fileId, target, letterTitle(m.role, m.text));
           } else {
             await api.addNativeNote(
               m,
               target,
+              validateDestination: validateDestination,
               pageImage: m.source == '图片'
                   ? await store.outgoingImage(m.id)
                   : null,
@@ -421,6 +415,7 @@ class SyncEngine {
             );
           }
           notes = await api.allNotes();
+          verifyRoleFolder(notes, session, folder);
           tree = NoteTree(notes, folder, hiddenFolders: hiddenFolders);
           var n = tree.nodes[fileId];
           if (n == null ||

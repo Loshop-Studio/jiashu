@@ -20,7 +20,8 @@ class Session {
     this.folder = '',
     this.loginId = '',
   });
-  String get account => '$school:$userId';
+  String get studentAccount => '$school:$userId';
+  String get account => '$studentAccount:$role';
   String get roleName => role == 'dad' ? '爸爸' : '妈妈';
   Map<String, dynamic> toJson() => {
     'school': school,

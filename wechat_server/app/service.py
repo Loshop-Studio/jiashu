@@ -16,7 +16,6 @@ from .db import Database, NoteJob, UserBinding
 from .renderer import render_image_note, render_text_note
 from .wechat import WeChatMessage
 from .zhongyu import (
-    CHINA_TZ,
     HttpConfirmationRequired,
     ZhongyuAuthError,
     ZhongyuClient,
@@ -166,7 +165,7 @@ class WeChatNoteService:
             return (
                 "使用说明：\n"
                 "1. 发送「绑定」获取专属网页链接，绑定中育学生账号\n"
-                "2. 绑定后直接发【文字】或【图片】，自动在云笔记新建笔记（默认写入「家书」目录，兼容家书 App）\n"
+                "2. 绑定后直接发【文字】或【图片】，自动在云笔记新建笔记（默认写入「家书 / 当前署名」目录，兼容家书 App）\n"
                 "3. 发送「目录 名称」切换目标文件夹（如：目录 家书）\n"
                 "4. 发送「署名 名称」切换署名（如：署名 爸爸 / 署名 妈妈 / 署名 爷爷）\n"
                 "5. 发送「状态」查看绑定信息与最近一条笔记结果\n"
@@ -254,8 +253,7 @@ class WeChatNoteService:
             title = format_jiashu_title(binding.role, text)
             msg_type = "text"
         else:
-            stamp = now_dt.astimezone(CHINA_TZ).strftime("%Y-%m-%d %H:%M")
-            title = format_jiashu_title(binding.role, f"[图片] {stamp}")
+            title = format_jiashu_title(binding.role, "【图片】")
             msg_type = "image"
 
         file_id = uuid.uuid4().hex
@@ -265,7 +263,7 @@ class WeChatNoteService:
             file_id=file_id,
             msg_type=msg_type,
             title=title,
-            folder_name=binding.target_folder_name,
+            folder_name=f"{binding.target_folder_name}/{display_signature(binding.role)}",
             status="pending",
             error_msg=None,
             created_at=now_ts,
@@ -407,17 +405,19 @@ class WeChatNoteService:
                 for attempt in range(2):
                     session = await self._get_valid_session(binding, force_relogin=(attempt == 1))
                     try:
-                        folder_id = binding.target_folder_id
-                        if not folder_id:
-                            folder_id = await self.zhongyu.ensure_root_folder(
-                                session, binding.target_folder_name
-                            )
-                            self.db.update_binding_folder(
-                                openid, binding.target_folder_name, folder_id
-                            )
+                        folder_id = await self.zhongyu.ensure_role_folder(
+                            session, binding.role, binding.target_folder_name
+                        )
+                        async def validate_destination():
+                            rows = await self.zhongyu.get_all_notes(session)
+                            root = self.zhongyu.private_folder(rows, "0", binding.target_folder_name)
+                            if not root or self.zhongyu.private_folder(rows, root, display_signature(binding.role)) != folder_id:
+                                raise ZhongyuError("身份目录已变化")
+
                         await self.zhongyu.create_native_note(
                             session,
                             parent_id=folder_id,
+                            validate_destination=validate_destination,
                             title=title,
                             page_png=page_png,
                             file_id=file_id,
@@ -426,7 +426,7 @@ class WeChatNoteService:
                         self.db.update_job(
                             msg_id,
                             status="success",
-                            folder_name=binding.target_folder_name,
+                            folder_name=f"{binding.target_folder_name}/{display_signature(binding.role)}",
                         )
                         return
                     except ZhongyuAuthError:

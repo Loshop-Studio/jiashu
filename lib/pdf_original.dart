@@ -5,6 +5,7 @@ import 'api.dart';
 import 'data.dart';
 import 'protocol.dart';
 import 'topics.dart';
+import 'role_folder.dart';
 
 /// Reads only the direct original offered by the selected private type-5 record.
 /// No PDF write or resource-list layout is assumed here.
@@ -16,6 +17,7 @@ Future<String> downloadPdfOriginal(
   required Set<String> hidden,
 }) async {
   final records = await api.allNotes();
+  verifyRoleFolder(records, api.session, root);
   final roots = records.where((n) => n['fileId'] == root).toList();
   if (root.isEmpty ||
       roots.length != 1 ||

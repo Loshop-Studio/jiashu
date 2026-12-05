@@ -7,6 +7,7 @@ import re
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -42,7 +43,10 @@ class FakeZhongyuClient:
     async def ensure_root_folder(self, session, folder_name, *, cached_folder_id=None):
         return f"folder-{folder_name}"
 
-    async def create_native_note(self, session, *, parent_id, title, page_png, file_id=None, now=None):
+    async def ensure_role_folder(self, session, role, family="家书"):
+        return f"folder-{family}/{role}"
+
+    async def create_native_note(self, session, *, parent_id, title, page_png, file_id=None, now=None, validate_destination=None):
         if self.delay > 0:
             await asyncio.sleep(self.delay)
         self.created_notes.append(
@@ -67,6 +71,10 @@ def _make_settings(tmp_path: Path, sync_wait_seconds: float = 3.5) -> Settings:
 
 
 def _post_wechat_text(client: TestClient, openid: str, content: str, msg_id: str) -> str:
+    return _post_message(client, openid, f"<MsgType>text</MsgType><Content><![CDATA[{content}]]></Content>", msg_id)
+
+
+def _post_message(client: TestClient, openid: str, payload: str, msg_id: str) -> str:
     ts = "1700000000"
     nonce = "abc123"
     sig = _sign(ts, nonce)
@@ -75,8 +83,7 @@ def _post_wechat_text(client: TestClient, openid: str, content: str, msg_id: str
         "<ToUserName><![CDATA[gh_test]]></ToUserName>"
         f"<FromUserName><![CDATA[{openid}]]></FromUserName>"
         f"<CreateTime>{ts}</CreateTime>"
-        "<MsgType><![CDATA[text]]></MsgType>"
-        f"<Content><![CDATA[{content}]]></Content>"
+        f"{payload}"
         f"<MsgId>{msg_id}</MsgId>"
         "</xml>"
     )
@@ -134,12 +141,22 @@ def test_wechat_verify_and_full_bind_then_create_note_flow(tmp_path: Path) -> No
     assert "妈妈：今天降温了记得加衣服" in note_reply
     assert "保存目录：家书" in note_reply
     assert len(fake_zy.created_notes) == 1
-    assert fake_zy.created_notes[0]["parent_id"] == "folder-家书"
+    assert fake_zy.created_notes[0]["parent_id"] == "folder-家书/mom"
 
     # 5. Duplicate MsgId (WeChat retry) does NOT create a second note
     dup_reply = _post_wechat_text(client, "openid_1", "今天降温了记得加衣服", "1002")
     assert "已新建中育云笔记" in dup_reply
     assert len(fake_zy.created_notes) == 1
+
+    png = io.BytesIO()
+    Image.new("RGB", (32, 32), "white").save(png, "PNG")
+    with patch("app.service.WeChatNoteService._download_wechat_image", return_value=png.getvalue()):
+        _post_message(
+            client, "openid_1",
+            "<MsgType>image</MsgType><PicUrl>https://example.com/IMG_001.png</PicUrl>",
+            "1002-image",
+        )
+    assert fake_zy.created_notes[-1]["title"] == "妈妈：【图片】"
 
     # 6. Switch role (preset & custom) and folder commands
     assert "爸爸" in _post_wechat_text(client, "openid_1", "署名 爸爸", "1003")

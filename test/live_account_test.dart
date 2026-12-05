@@ -14,6 +14,25 @@ import 'package:jiashu/sync.dart';
 import 'package:jiashu/native_note.dart';
 import 'package:jiashu/protocol.dart';
 
+// Present only the disposable test namespace as 家书. Never adopt the real one.
+class SandboxApi extends SchoolApi {
+  final String family, name;
+  SandboxApi(super.session, this.family, this.name, {super.pageRenderer});
+  @override
+  Future<List<Map<String, dynamic>>> allNotes({
+    bool includeRecycled = false,
+  }) async {
+    final rows = await super.allNotes(includeRecycled: includeRecycled);
+    return [
+      for (final n in rows)
+        if (n['fileId'] == family && n['fileName'] == name)
+          {...n, 'fileName': '家书'}
+        else if (n['parentId'] != '0')
+          n,
+    ];
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final raw = Platform.environment['JIASHU_LIVE_SESSION'];
@@ -68,13 +87,18 @@ void main() {
           ),
           true,
         );
-        await store.set('folder', folder);
+        final dad = SyncEngine.newId();
+        created.add(dad);
+        await api.addFolder(dad, folder, '爸爸');
+        await store.set('folder', dad);
         await store.set('folderVerified', '1');
         final engine = SyncEngine(
           s,
           store,
-          apiFactory: (session) => SchoolApi(
+          apiFactory: (session) => SandboxApi(
             session,
+            folder,
+            rootName,
             pageRenderer: (_) =>
                 File('test/fixtures/native-page.png').readAsBytes(),
           ),
@@ -112,10 +136,7 @@ void main() {
               .length,
           2,
         );
-        expect(
-          after.singleWhere((n) => n['fileId'] == topic)['parentId'],
-          folder,
-        );
+        expect(after.singleWhere((n) => n['fileId'] == topic)['parentId'], dad);
         expect(
           after.singleWhere((n) => n['fileId'] == branch)['parentId'],
           topic,

@@ -439,51 +439,67 @@ class ZhongyuClient:
         cached_folder_id: str | None = None,
         instant: datetime | None = None,
     ) -> str:
-        notes = await self.get_all_notes(session, instant=instant)
-        # First verify cached folder ID if provided
-        if cached_folder_id:
-            for item in notes:
-                if (
-                    item.get("fileId") == cached_folder_id
-                    and str(item.get("type")) == "0"
-                    and str(item.get("parentId")) == "0"
-                    and item.get("shared") in (False, 0, None)
-                    and item.get("fileName") == folder_name
-                ):
-                    return cached_folder_id
+        seed = f"jiashu:v1:{session.school}:{session.user_id}"
+        if folder_name != "家书":
+            seed += ":" + folder_name
+        return await self._ensure_folder(session, "0", folder_name, seed, instant)
 
-        # Search existing unshared root folder by name
-        for item in notes:
-            if (
-                item.get("fileName") == folder_name
-                and str(item.get("type")) == "0"
-                and str(item.get("parentId")) == "0"
-                and item.get("shared") in (False, 0, None)
-                and item.get("fileId")
-            ):
-                return str(item["fileId"])
+    @staticmethod
+    def private_folder(rows, parent, name):
+        matches = [n for n in rows if str(n.get("type")) == "0"
+                   and str(n.get("parentId")) == parent and n.get("fileName") == name
+                   and n.get("isRecycleBin") not in (True, 1)]
+        if not matches:
+            return None
+        key = matches[0].get("fileId")
+        if (len(matches) != 1 or matches[0].get("shared") not in (False, 0)
+                or not isinstance(key, str) or not key or key == "0"
+                or sum(n.get("fileId") == key for n in rows) != 1):
+            raise ZhongyuError("目录重复、共享或编号不正确")
+        return key
 
-        # Create a new root folder
-        new_id = uuid.uuid4().hex
-        await self._call_api(
-            session,
-            "/CloudNotes/api/Notes/AddOrUpdate",
-            body={
-                "fileId": new_id,
-                "fileName": folder_name,
-                "fileUrl": "",
-                "parentId": "0",
-                "type": "0",
-            },
-            notes=True,
-            instant=instant,
-        )
-        # Verify folder creation
-        updated = await self.get_all_notes(session, instant=instant)
-        for item in updated:
-            if item.get("fileId") == new_id and str(item.get("type")) == "0":
-                return new_id
-        raise ZhongyuError("新建目标目录后回读失败")
+    async def _ensure_folder(self, session, parent, name, seed, instant=None, family=None):
+        rows = await self.get_all_notes(session, include_recycled=True, instant=instant)
+        if family and self.private_folder(rows, "0", family) != parent:
+            raise ZhongyuError("家书目录已变化")
+        existing = self.private_folder(rows, parent, name)
+        if existing:
+            return existing
+        key = uuid.uuid5(uuid.NAMESPACE_URL, seed).hex
+        if any(n.get("fileId") == key for n in rows):
+            raise ZhongyuError("请先恢复原有的私有目录")
+        await self._call_api(session, "/CloudNotes/api/Notes/AddOrUpdate",
+            body={"fileId": key, "fileName": name, "fileUrl": "", "parentId": parent, "type": "0"},
+            notes=True, instant=instant)
+        rows = await self.get_all_notes(session, instant=instant)
+        if (self.private_folder(rows, parent, name) != key
+                or (family and self.private_folder(rows, "0", family) != parent)):
+            raise ZhongyuError("新建目录回读失败")
+        return key
+
+    async def ensure_role_folder(self, session, role, family="家书"):
+        root = await self.ensure_root_folder(session, family)
+        name = display_signature(role)
+        return await self._ensure_folder(session, root, name, f"jiashu:role:{root}:{name}", family=family)
+
+    async def note_pages(self, session, key):
+        query = NotesCodec().encode(f"fileId={key}")
+        data = await self._call_api(session, "/CloudNotes/api/Resources/GetByFileId?" + query, notes=True)
+        if str(data.get("userId")) != session.user_id or not isinstance(data.get("resourceList"), list):
+            raise ZhongyuError("云笔记账号身份不匹配")
+        pages = []
+        for r in data["resourceList"]:
+            if r.get("wasDeleted") in (True, 1):
+                continue
+            if r.get("fileId") != key or str(r.get("userId")) != session.user_id:
+                raise ZhongyuError("笔记页面身份不匹配")
+            if str(r.get("resourceType")) != "2":
+                continue
+            url = urlparse(str(r.get("ossImageUrl", "")))
+            if url.scheme not in ("http","https") or not OSS_HOST_RE.fullmatch(url.netloc):
+                raise ZhongyuError("笔记图片地址异常")
+            pages.append((int(r.get("pageIndex", 0)), url._replace(scheme="https").geturl()))
+        return [url for _, url in sorted(pages)]
 
     async def _upload_oss_blobs(
         self,
@@ -549,6 +565,7 @@ class ZhongyuClient:
         parent_id: str,
         title: str,
         page_png: bytes,
+        validate_destination=None,
         file_id: str | None = None,
         now: datetime | None = None,
     ) -> str:
@@ -623,6 +640,8 @@ class ZhongyuClient:
                 }
             )
 
+        if validate_destination is not None:
+            await validate_destination()
         await self._call_api(
             session,
             "/CloudNotes/api/Resources/AddOrUpdate",

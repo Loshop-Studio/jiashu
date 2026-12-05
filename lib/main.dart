@@ -5,6 +5,8 @@ import 'package:flutter_background_service/flutter_background_service.dart';
 import 'alerts.dart';
 import 'api.dart';
 import 'data.dart';
+import 'online_update.dart';
+import 'legacy_archive.dart';
 import 'image_message.dart';
 import 'note_editor.dart';
 import 'pdf_reader.dart';
@@ -378,7 +380,7 @@ class _LoginPageState extends State<LoginPage> {
                 ),
                 const SizedBox(height: 20),
                 const Text(
-                  '使用孩子的学生账号。爸爸 / 妈妈是消息署名，并非学校账号角色。家书是独立客户端。',
+                  '使用孩子的学生账号。孩子在「家书 / 爸爸」或「家书 / 妈妈」里回复对应家长。',
                   style: TextStyle(fontSize: 12, color: muted, height: 1.6),
                 ),
               ],
@@ -440,6 +442,11 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   Future<void> init() async {
     store = await Store.open(session.account);
     await refresh();
+    if (await store!.setting('background') == null &&
+        await Store(store!.db, session.studentAccount).setting('background') ==
+            '1') {
+      await store!.set('background', '1');
+    }
     background = await store!.setting('background') == '1';
     if (!active) return;
     if (background) await FlutterBackgroundService().startService();
@@ -905,6 +912,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                 '${session.username} · ${session.school} · ${session.roleName}',
                 style: const TextStyle(color: muted),
               ),
+              const OnlineUpdate(),
+              if (store != null) LegacyArchive(store!, session),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 title: const Text('后台接收与新消息提醒'),
@@ -967,8 +976,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
             ),
             Text(
               topicId.isEmpty
-                  ? '与孩子的日常 · ${session.roleName}'
-                  : '家书 / ${topics.path(topicId).length} 层话题 · ${session.roleName}',
+                  ? '家书 / ${session.roleName} · 日常消息'
+                  : '家书 / ${session.roleName} / ${topics.path(topicId).length} 层话题',
               style: const TextStyle(fontSize: 12, color: muted),
             ),
           ],

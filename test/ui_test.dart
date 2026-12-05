@@ -27,7 +27,7 @@ class _UnusedStore extends Fake implements Store {
 
 void main() {
   testWidgets(
-    'Photo picker handles cancellation and previews the editable title before sending',
+    'Photo picker handles cancellation and uses a fixed image title before sending',
     (tester) async {
       const channel = MethodChannel('cn.jiashu/attachment');
       final messenger = tester.binding.defaultBinaryMessenger;
@@ -40,7 +40,7 @@ void main() {
         (_) async => {'kind': 'image', 'name': '相册/春游.png', 'png': png},
       );
       final picked = await PickedAttachment.pick() as PickedPhoto;
-      expect(picked.title, '春游');
+      expect(picked.title, '【图片】');
       String? submitted;
       await tester.pumpWidget(
         MaterialApp(
@@ -64,17 +64,10 @@ void main() {
       expect(submitted, isNull);
       await tester.tap(find.text('选图'));
       await tester.pumpAndSettle();
-      await tester.enterText(find.byType(TextField), ' ');
-      await tester.pump();
-      expect(
-        tester.widget<FilledButton>(find.byType(FilledButton)).onPressed,
-        isNull,
-      );
-      await tester.enterText(find.byType(TextField), ' 春游合照 ');
-      await tester.pump();
+      expect(find.byType(TextField), findsNothing);
       await tester.tap(find.text('发送'));
       await tester.pumpAndSettle();
-      expect(submitted, '春游合照');
+      expect(submitted, '【图片】');
     },
   );
   testWidgets(
@@ -421,7 +414,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('发送'));
     await tester.pumpAndSettle();
-    expect(find.text('春游合影').hitTestable(), findsOneWidget);
+    expect(find.text('【图片】').hitTestable(), findsOneWidget);
     expect(find.text('留给下条消息'), findsOneWidget);
     expect(find.byType(Image), findsNothing);
     final picture = (await store.messages()).singleWhere(
@@ -481,7 +474,7 @@ void main() {
     await tester.pumpAndSettle();
     expect((await store.messages()).length, beforePdf);
     expect(find.text('留给下条消息'), findsOneWidget);
-    await tester.tap(find.text('春游合影'));
+    await tester.tap(find.text('【图片】'));
     await tester.pumpAndSettle();
     expect(find.byType(Image), findsOneWidget);
     await tester.pageBack();

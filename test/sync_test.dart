@@ -51,6 +51,37 @@ void main() {
     await db.close();
   });
   test(
+    'Same-title photos stay separate and routine checks resume after sending',
+    () async {
+      final fixture = NativeFixture();
+      final engine = SyncEngine(session, store, apiFactory: fixture.api);
+      final png = File('test/fixtures/native-page.png').readAsBytesSync();
+      final first = await engine.enqueue('IMG_001', photo: png);
+      await engine.run();
+      expect((await store.get(first))!.status, 'synced');
+      await db.update(
+        'messages',
+        {'resourceCheckedAt': 1},
+        where: 'id=?',
+        whereArgs: [first],
+      );
+      final second = await engine.enqueue('IMG_002', photo: png);
+      await engine.run();
+      expect((await store.get(second))!.status, 'synced');
+      expect((await store.get(first))!.resourceCheckedAt, 1);
+      expect(
+        fixture.notes
+            .where((n) => n['fileName'] == '爸爸：【图片】')
+            .map((n) => n['fileId'])
+            .toSet(),
+        {first, second},
+      );
+      expect(first, isNot(second));
+      await engine.run();
+      expect((await store.get(first))!.resourceCheckedAt, greaterThan(1));
+    },
+  );
+  test(
     'Photo survives restart and a lost registration response; stale bytes never confirm delivery',
     () async {
       final fixture = NativeFixture()..loseFinalResponse = true;
@@ -72,7 +103,7 @@ void main() {
       final sync = SyncEngine(session, reopened, apiFactory: fixture.api);
       await sync.run();
       final record = fixture.notes.singleWhere((n) => n['fileId'] == id);
-      expect(record['fileName'], '爸爸：合影');
+      expect(record['fileName'], '爸爸：【图片】');
       expect(record['parentId'], 'weekend');
       for (final type in ['0', '2']) {
         final resource = fixture.resources.singleWhere(
@@ -486,7 +517,7 @@ void main() {
       expect(fixture.registrations, 3);
       expect(
         fixture.notes.singleWhere(
-          (n) => n['fileId'] != 'root' && n['fileId'] != 'child-note',
+          (n) => '${n['type']}' == '12' && n['fileId'] != 'child-note',
         )['version'],
         1,
       );

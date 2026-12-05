@@ -28,7 +28,10 @@ Map<String, dynamic> node(
 };
 
 class TopicServer extends SchoolApi {
-  final records = <Map<String, dynamic>>[node('root', '0', '家书', topic: true)];
+  final records = <Map<String, dynamic>>[
+    node('family', '0', '家书', topic: true),
+    node('root', 'family', '爸爸', topic: true),
+  ];
   final hashes = <String, String>{}, failures = <String>{};
   final reads = <String>[];
   int folderWrites = 0, noteWrites = 0;
@@ -53,9 +56,11 @@ class TopicServer extends SchoolApi {
     Message m,
     String parent, {
     Uint8List? pageImage,
+    Future<void> Function()? validateDestination,
     Future<void> Function()? checkpoint,
   }) async {
     await checkpoint?.call();
+    await validateDestination?.call();
     noteWrites++;
     records.add(
       node(NativeNote.fileId(m.id), parent, letterTitle(m.role, m.text)),
@@ -112,6 +117,40 @@ void main() {
     await store.set('folder', 'root');
   });
   tearDown(() => db.close());
+  test(
+    'Role folders isolate incoming notes, topics and outgoing destinations',
+    () async {
+      server.records.removeWhere((n) => n['fileId'] == 'root');
+      await store.set('folder', '');
+      server.records.addAll([
+        node('mom', 'family', '妈妈', topic: true),
+        node('other', 'mom', '给妈妈'),
+        node('old', 'family', '旧笔记'),
+      ]);
+      final id = await engine.enqueue('给孩子');
+      await engine.run();
+      final dad = await store.setting('folder');
+      expect(
+        server.records.singleWhere((n) => n['fileId'] == id)['parentId'],
+        dad,
+      );
+      expect((await store.messages()).map((m) => m.text), ['给孩子']);
+      server.records.add(node('reply', dad!, '给爸爸'));
+      final blocked = await engine.enqueue('不能串发', topicId: 'mom');
+      await engine.run();
+      expect((await store.get(blocked))!.status, 'conflict');
+      expect(
+        (await store.messages())
+            .singleWhere((m) => m.remoteId == 'reply')
+            .unread,
+        isTrue,
+      );
+      server.records.singleWhere((n) => n['fileId'] == dad)['parentId'] = 'mom';
+      await engine.enqueue('不能发到移动的目录');
+      await engine.run();
+      expect(server.noteWrites, 1);
+    },
+  );
   Future<Message> remote(String id) async => (await store.messages())
       .singleWhere((m) => m.remoteId == id && !m.isUpdate);
 
@@ -339,7 +378,7 @@ void main() {
         ).visibleMessages()).map((m) => m.remoteId).toSet(),
         {'sibling', 'keep'},
       );
-      expect(server.records, hasLength(8)); // All server objects remain.
+      expect(server.records, hasLength(9)); // All server objects remain.
       expect(server.folderWrites, 0);
       expect(server.noteWrites, 0);
       // Moving a previously hidden descendant outside does not resurrect it.

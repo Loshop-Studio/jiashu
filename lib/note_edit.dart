@@ -8,6 +8,7 @@ import 'data.dart';
 import 'native_note.dart';
 import 'protocol.dart';
 import 'topics.dart';
+import 'role_folder.dart';
 
 /// Stage a single page under new object keys. Persist its manifest before the
 /// resource update so a later sync can finish publication after a lost response.
@@ -228,6 +229,7 @@ class NotePageEdit {
     Map<String, dynamic>? expected,
   ) async {
     final notes = await api.allNotes();
+    verifyRoleFolder(notes, api.session, root);
     final roots = notes.where((n) => n['fileId'] == root);
     final n = NoteTree(notes, root).nodes[id];
     if (roots.length != 1 ||

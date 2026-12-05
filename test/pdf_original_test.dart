@@ -76,7 +76,8 @@ void main() {
                 jsonEncode({
                   'userId': '123',
                   'noteList': [
-                    row('root', '0', 0),
+                    row('family', '0', 0)..['fileName'] = '家书',
+                    row('root', 'family', 0)..['fileName'] = '爸爸',
                     row('topic', 'root', 0),
                     record,
                   ],

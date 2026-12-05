@@ -27,13 +27,21 @@ void main() {
       final dir = await Directory.systemTemp.createTemp('jiashu-pdf-test-');
       try {
         final rows = await api.allNotes();
-        final root =
+        final family =
             rows.singleWhere(
                   (n) =>
                       n['fileName'] == '家书' &&
                       n['parentId'] == '0' &&
                       '${n['type']}' == '0' &&
                       (n['shared'] == false || n['shared'] == 0),
+                )['fileId']
+                as String;
+        final root =
+            rows.singleWhere(
+                  (n) =>
+                      n['parentId'] == family &&
+                      n['fileName'] == api.session.roleName &&
+                      '${n['type']}' == '0',
                 )['fileId']
                 as String;
         final n = rows.singleWhere(

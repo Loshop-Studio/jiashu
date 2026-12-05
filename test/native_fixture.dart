@@ -15,6 +15,13 @@ class NativeFixture {
   final notes = <Map<String, dynamic>>[
     {
       'fileId': 'root',
+      'parentId': 'family',
+      'fileName': '爸爸',
+      'shared': false,
+      'type': 0,
+    },
+    {
+      'fileId': 'family',
       'parentId': '0',
       'fileName': '家书',
       'type': 0,
@@ -151,7 +158,14 @@ class NativeFixture {
         return cloud(null);
       }
       if (request.url.path.endsWith('Resources/GetByFileId')) {
-        return cloud({'userId': session.userId, 'resourceList': resources});
+        final query = codec.cipher.decrypt64(
+          Uri.decodeComponent(request.url.query),
+        );
+        final id = Uri.splitQueryString(query)['fileId'];
+        return cloud({
+          'userId': session.userId,
+          'resourceList': resources.where((r) => r['fileId'] == id).toList(),
+        });
       }
       expect(request.url.path, '/CloudNotes/api/Notes/GetAll');
       beforeNoteRead?.call();

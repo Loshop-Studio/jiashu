@@ -74,7 +74,9 @@ String principalFromToken(String token) {
   }
 }
 
-/// The server's fileId identifies a message; the visible title is just its byline and text.
+const photoTitle = '【图片】';
+
+/// The server's fileId identifies a message. Its title contains the byline and text.
 String letterTitle(String role, String body) {
   if (!['dad', 'mom'].contains(role)) {
     throw const FormatException('Invalid letter identity');
