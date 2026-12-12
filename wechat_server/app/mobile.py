@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import io
+import logging
 import os
 import re
 import secrets
@@ -22,7 +23,8 @@ from pydantic import BaseModel, Field, SecretStr
 
 from .renderer import render_image_note, render_text_note
 from .zhongyu import (ZhongyuClient, ZhongyuError, ZhongyuAuthError, ZhongyuSession,
-                      display_signature, format_jiashu_title, HttpConfirmationRequired)
+                      display_signature, format_jiashu_title, HttpConfirmationRequired,
+                      ZhongyuDirectoryError, ZhongyuSchoolCodeError)
 
 ROOT = Path(__file__).resolve().parents[2]
 LIMIT = 10 * 1024 * 1024
@@ -117,12 +119,29 @@ def create_app(zy=None):
     @app.exception_handler(ZhongyuError)
     @app.exception_handler(httpx.HTTPError)
     async def upstream(request, exc):
-        if isinstance(exc, HttpConfirmationRequired):
-            return JSONResponse({"detail": "学校仅支持 HTTP，请确认风险后再登录"}, 400)
-        if isinstance(exc, ZhongyuAuthError):
-            sessions.pop(request.headers.get("authorization"), None)
-            return JSONResponse({"detail": "登录失败或已过期，请核对账号后重新登录"}, 401)
-        return JSONResponse({"detail": "中育服务请求失败，请检查私有目录和网络，刷新后重试"}, 502)
+        stage = getattr(request.state, "stage", {
+            "/api/messages": "读取消息", "/api/text": "发送文字", "/api/image": "发送图片",
+        }.get(request.url.path, "读取笔记"))
+        status = 502
+        if isinstance(exc, httpx.TimeoutException):
+            status, detail = 504, "连接中育超时，请稍后重试"
+        elif isinstance(exc, httpx.HTTPError):
+            detail = "家书服务器连接中育失败，请检查服务器的网络连接"
+        else:
+            # ZhongyuError messages are provider-client diagnostics. Do not expose
+            # HTTP exceptions, upstream bodies, URLs, usernames or session headers.
+            detail = str(exc).replace("重新绑定", "重新登录")
+            if isinstance(exc, HttpConfirmationRequired):
+                status, detail = 400, "学校仅支持 HTTP，请确认传输风险后再登录"
+            elif isinstance(exc, ZhongyuSchoolCodeError):
+                status = 400
+            elif isinstance(exc, ZhongyuDirectoryError):
+                status = 409
+            elif isinstance(exc, ZhongyuAuthError):
+                sessions.pop(request.headers.get("authorization"), None)
+                status = 401
+        logging.getLogger(__name__).warning("%s失败 (%d): %s", stage, status, detail)
+        return JSONResponse({"detail": f"{stage}：{detail}"}, status)
 
     async def identity(request: Request):
         key = request.headers.get("authorization")
@@ -133,7 +152,7 @@ def create_app(zy=None):
         return chat
 
     @app.post("/api/login")
-    async def login(body: Login):
+    async def login(body: Login, request: Request):
         now = time.time()
         while attempts and attempts[0] < now - 60:
             attempts.popleft()
@@ -143,8 +162,10 @@ def create_app(zy=None):
         if len(attempts) >= 20 or len(sessions) >= 256:
             raise HTTPException(429, "登录次数过多，请稍后再试")
         attempts.append(now)
+        request.state.stage = "中育登录"
         student = await zy.login(body.school, body.username, body.password.get_secret_value(),
                                  allow_http=body.allow_http)
+        request.state.stage = f"打开家书 / {display_signature(body.role)}"
         folder = await zy.ensure_role_folder(student, body.role)
         token = secrets.token_urlsafe(32)
         expiry = min(student.token_exp or now + 86400, now + 86400)

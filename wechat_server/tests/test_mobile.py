@@ -2,6 +2,7 @@ import io
 import uuid
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
@@ -102,3 +103,30 @@ async def test_order_and_identity_of_pages():
     rows[0]["userId"]="456"
     with pytest.raises(ZhongyuError):
         await client.note_pages(student,"n")
+
+@pytest.mark.parametrize(("failure", "status", "expected"), [
+    (ZhongyuError("学校查询网关返回 HTTP 503"), 502, "学校查询网关返回 HTTP 503"),
+    (httpx.ReadTimeout("sensitive-value"), 504, "超时"),
+])
+def test_login_shows_failure_stage_without_http_details(failure, status, expected):
+    cloud = Cloud()
+    cloud.login = AsyncMock(side_effect=failure)
+    response = TestClient(create_app(cloud)).post("/api/login", json={
+        "school": "test", "username": "student", "password": "secret", "role": "dad",
+    })
+    assert response.status_code == status
+    detail = response.json()["detail"]
+    assert "中育登录" in detail and expected in detail
+    assert "secret" not in detail and "sensitive-value" not in detail
+
+
+def test_directory_failure_after_login_and_recovery():
+    cloud = Cloud()
+    cloud.rows = [row("root", "0", "家书"), row("a", "root", "妈妈"), row("b", "root", "妈妈")]
+    client = TestClient(create_app(cloud))
+    data = {"school": "test", "username": "student", "password": "secret", "role": "mom"}
+    response = client.post("/api/login", json=data)
+    assert response.status_code == 409
+    assert "打开家书 / 妈妈" in response.json()["detail"] and "多个" in response.json()["detail"]
+    cloud.rows.pop()
+    assert client.post("/api/login", json=data).json()["folder"] == "a"

@@ -169,3 +169,19 @@ async def test_full_native_note_creation_and_version_bump() -> None:
     assert saved_note["version"] == 1
     assert saved_note["parentId"] == folder_id
     assert saved_note["fileUrl"].startswith("http://ezy-test.oss-cn-hangzhou.aliyuncs.com/note_v2/res/98765/20261117/")
+
+@pytest.mark.asyncio
+async def test_retry_temporary_read_failure_but_send_login_only_once():
+    calls = []
+    def handler(request):
+        calls.append(request.method)
+        if len(calls) == 1:
+            raise httpx.ConnectError("connection reset", request=request)
+        if request.method == "GET":
+            return httpx.Response(200, json={"server": "https://test.zykj.org"})
+        raise httpx.ReadTimeout("response lost", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(httpx.ReadTimeout):
+            await ZhongyuClient(ASSETS_DIR, client).login("test", "student", "pwd")
+    assert calls == ["GET", "GET", "POST"]

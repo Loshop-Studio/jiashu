@@ -48,6 +48,14 @@ class ZhongyuError(Exception):
     """Base error for Zhongyu API operations."""
 
 
+class ZhongyuDirectoryError(ZhongyuError):
+    """The selected folder cannot safely be used."""
+
+
+class ZhongyuSchoolCodeError(ZhongyuError):
+    """A school code was invalid or did not resolve."""
+
+
 class ZhongyuAuthError(ZhongyuError):
     """Credentials rejected or official App verification required."""
 
@@ -252,12 +260,27 @@ class ZhongyuClient:
         content: bytes | str | None = None,
         timeout: float = 20.0,
     ) -> httpx.Response:
+        async def request(client):
+            # A lost response to a write may already represent a successful save.
+            attempts = 2 if method == "GET" else 1
+            for attempt in range(attempts):
+                try:
+                    response = await client.request(
+                        method, url, headers=headers, content=content, timeout=timeout,
+                        follow_redirects=False,
+                    )
+                except (httpx.ConnectError, httpx.TimeoutException, httpx.ReadError):
+                    if attempt + 1 == attempts:
+                        raise
+                else:
+                    if attempt + 1 == attempts or response.status_code not in (502, 503, 504):
+                        return response
+                await asyncio.sleep(0.2)
+
         if self._http is not None:
-            return await self._http.request(
-                method, url, headers=headers, content=content, timeout=timeout, follow_redirects=False
-            )
-        async with httpx.AsyncClient(follow_redirects=False, timeout=timeout) as client:
-            return await client.request(method, url, headers=headers, content=content)
+            return await request(self._http)
+        async with httpx.AsyncClient() as client:
+            return await request(client)
 
     async def login(
         self,
@@ -270,7 +293,7 @@ class ZhongyuClient:
     ) -> ZhongyuSession:
         school = school.strip()
         if not SCHOOL_CODE_RE.fullmatch(school):
-            raise ZhongyuError("学校代码格式不正确")
+            raise ZhongyuSchoolCodeError("学校代码应为 1–40 个字母、数字、下划线或连字符")
 
         address = previous_base
         try:
@@ -280,14 +303,23 @@ class ZhongyuClient:
                 headers={"Accept": "application/json"},
                 timeout=15.0,
             )
-            if disc_resp.status_code == 200:
-                data = disc_resp.json()
-                address = data.get("server") or address
-            elif disc_resp.status_code < 500 or not previous_base:
-                raise ZhongyuError("无法查询学校，请检查学校代码")
-        except (httpx.HTTPError, ValueError):
+        except httpx.RequestError as exc:
             if not previous_base:
-                raise ZhongyuError("学校网关连接失败，请稍后重试")
+                detail = "查询学校地址超时，请稍后重试" if isinstance(exc, httpx.TimeoutException) else "家书服务器无法连接中育学校查询网关"
+                raise ZhongyuError(detail) from exc
+        else:
+            if disc_resp.status_code == 200:
+                try:
+                    data = disc_resp.json()
+                except ValueError as exc:
+                    raise ZhongyuError("学校查询网关返回了无效数据") from exc
+                if not isinstance(data, dict) or not isinstance(data.get("server"), str) or not data["server"].strip():
+                    raise ZhongyuSchoolCodeError("未查到学校服务器，请核对学校代码")
+                address = data["server"]
+            elif disc_resp.status_code == 404:
+                raise ZhongyuSchoolCodeError("未查到这所学校，请核对学校代码")
+            elif disc_resp.status_code < 500 or not previous_base:
+                raise ZhongyuError(f"学校查询网关返回 HTTP {disc_resp.status_code}")
 
         base = validate_school_base(address, allow_http)
         resp = await self._request_school(
@@ -398,9 +430,16 @@ class ZhongyuClient:
 
         if codec is not None:
             if str(envelope.get("code")) != "0":
-                raise ZhongyuError(f"云笔记未接受请求（code={envelope.get('code')}）")
+                code = str(envelope.get("code", ""))
+                safe_code = code if re.fullmatch(r"-?[0-9]{1,10}", code) else "未知"
+                raise ZhongyuError(f"云笔记未接受请求（业务码 {safe_code}）")
             data = envelope.get("data")
-            return codec.decode(data) if isinstance(data, str) and data else data
+            if isinstance(data, str) and data:
+                try:
+                    return codec.decode(data)
+                except (ValueError, UnicodeError) as exc:
+                    raise ZhongyuError("云笔记响应解码失败，请检查家书服务器的系统时间并重试") from exc
+            return data
 
         if envelope.get("success") is not True:
             raise ZhongyuError("服务器未接受请求")
@@ -452,22 +491,25 @@ class ZhongyuClient:
         if not matches:
             return None
         key = matches[0].get("fileId")
-        if (len(matches) != 1 or matches[0].get("shared") not in (False, 0)
-                or not isinstance(key, str) or not key or key == "0"
+        if len(matches) != 1:
+            raise ZhongyuDirectoryError(f"发现多个「{name}」目录，请在平板核对同一层的同名目录并同步")
+        if matches[0].get("shared") not in (False, 0):
+            raise ZhongyuDirectoryError(f"无法确认「{name}」为私有目录，请在平板核对共享状态并同步")
+        if (not isinstance(key, str) or not key or key == "0"
                 or sum(n.get("fileId") == key for n in rows) != 1):
-            raise ZhongyuError("目录重复、共享或编号不正确")
+            raise ZhongyuDirectoryError("云笔记目录编号异常，请在平板同步后重试")
         return key
 
     async def _ensure_folder(self, session, parent, name, seed, instant=None, family=None):
         rows = await self.get_all_notes(session, include_recycled=True, instant=instant)
         if family and self.private_folder(rows, "0", family) != parent:
-            raise ZhongyuError("家书目录已变化")
+            raise ZhongyuDirectoryError("家书目录已变化，请在平板同步后重试")
         existing = self.private_folder(rows, parent, name)
         if existing:
             return existing
         key = uuid.uuid5(uuid.NAMESPACE_URL, seed).hex
         if any(n.get("fileId") == key for n in rows):
-            raise ZhongyuError("请先恢复原有的私有目录")
+            raise ZhongyuDirectoryError(f"请在平板检查原有的「{name}」目录是否被移动或移入回收站，恢复后同步")
         await self._call_api(session, "/CloudNotes/api/Notes/AddOrUpdate",
             body={"fileId": key, "fileName": name, "fileUrl": "", "parentId": parent, "type": "0"},
             notes=True, instant=instant)
@@ -478,8 +520,15 @@ class ZhongyuClient:
         return key
 
     async def ensure_role_folder(self, session, role, family="家书"):
-        root = await self.ensure_root_folder(session, family)
         name = display_signature(role)
+        rows = await self.get_all_notes(session, include_recycled=True)
+        root = self.private_folder(rows, "0", family)
+        if root:
+            existing = self.private_folder(rows, root, name)
+            if existing:
+                return existing
+        else:
+            root = await self.ensure_root_folder(session, family)
         return await self._ensure_folder(session, root, name, f"jiashu:role:{root}:{name}", family=family)
 
     async def note_pages(self, session, key):
