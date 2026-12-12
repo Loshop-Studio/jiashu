@@ -36,6 +36,16 @@ curl -fsSL https://raw.githubusercontent.com/nickfox395/jiashu/c28713ab367b6b507
 - 本机 8000 已被占用时，在竖线右侧使用 `sudo bash -s -- --port 8090`。可同时加 `--domain 你的域名`。已有代理请将上游端口一并改为 8090。
 - 个人仓库无法访问时，可把脚本地址里的 `nickfox395` 改为 `Loshop-Studio`。脚本下载 ZIP 失败也会尝试工作室镜像，校验值相同。
 
+### 更新现有服务，修复网页登录提示
+
+通过一键脚本安装了网页服务 0.1.0 的用户，可在原服务器上执行：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Loshop-Studio/jiashu/a81211512b01f87e2055e6e93c0775dbb38d3656/update-web-login.sh -o update-web-login.sh && sudo bash update-web-login.sh
+```
+
+脚本会核对两个程序文件、备份旧版并重启家书网页服务。启动检查失败时会恢复旧文件。重启后请在网页重新登录。如果仍有报错，页面会显示具体步骤与原因。
+
 ### 脚本会安装什么
 
 安装目录为 `/opt/jiashu-mobile`。脚本按需通过 APT 安装 Python 虚拟环境、中文字体和 CA 证书，再把 Python 依赖装到应用自己的虚拟环境。根目录和脚本不需要填写学校账号。服务由 systemd 以非特权身份运行，默认仅监听本机 8000，开机自启。
