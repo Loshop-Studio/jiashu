@@ -52,6 +52,24 @@ class ZhongyuDirectoryError(ZhongyuError):
     """The selected folder cannot safely be used."""
 
 
+class FolderIdConflict(ZhongyuDirectoryError):
+    """The notes service explicitly rejected a new folder's primary key."""
+
+
+def _duplicate_folder_id(envelope: dict) -> bool:
+    # The service also uses 9999 for unrelated errors. Never expose database text.
+    if str(envelope.get("code")) != "9999":
+        return False
+    for field in ("msg", "message"):
+        value = envelope.get(field)
+        if isinstance(value, str) and re.search(
+            r"""Duplicate\s+entry\b[^\r\n]*?\bfor\s+key\s+['"`](?:ezy_notes\.)?PRIMARY['"`]""",
+            value, re.IGNORECASE,
+        ):
+            return True
+    return False
+
+
 class ZhongyuSchoolCodeError(ZhongyuError):
     """A school code was invalid or did not resolve."""
 
@@ -430,6 +448,10 @@ class ZhongyuClient:
 
         if codec is not None:
             if str(envelope.get("code")) != "0":
+                if (path == "/CloudNotes/api/Notes/AddOrUpdate"
+                        and isinstance(body, dict) and str(body.get("type")) == "0"
+                        and _duplicate_folder_id(envelope)):
+                    raise FolderIdConflict("中育云笔记的目录编号已被占用")
                 code = str(envelope.get("code", ""))
                 safe_code = code if re.fullmatch(r"-?[0-9]{1,10}", code) else "未知"
                 raise ZhongyuError(f"云笔记未接受请求（业务码 {safe_code}）")
@@ -501,23 +523,47 @@ class ZhongyuClient:
         return key
 
     async def _ensure_folder(self, session, parent, name, seed, instant=None, family=None):
-        rows = await self.get_all_notes(session, include_recycled=True, instant=instant)
-        if family and self.private_folder(rows, "0", family) != parent:
-            raise ZhongyuDirectoryError("家书目录已变化，请在平板同步后重试")
-        existing = self.private_folder(rows, parent, name)
+        async def lookup():
+            rows = await self.get_all_notes(session, include_recycled=True, instant=instant)
+            if family and self.private_folder(rows, "0", family) != parent:
+                raise ZhongyuDirectoryError("家书目录已变化，请在平板同步后重试")
+            return self.private_folder(rows, parent, name), {n.get("fileId") for n in rows}
+
+        existing, occupied = await lookup()
         if existing:
             return existing
-        key = uuid.uuid5(uuid.NAMESPACE_URL, seed).hex
-        if any(n.get("fileId") == key for n in rows):
-            raise ZhongyuDirectoryError(f"请在平板检查原有的「{name}」目录是否被移动或移入回收站，恢复后同步")
-        await self._call_api(session, "/CloudNotes/api/Notes/AddOrUpdate",
-            body={"fileId": key, "fileName": name, "fileUrl": "", "parentId": parent, "type": "0"},
-            notes=True, instant=instant)
-        rows = await self.get_all_notes(session, instant=instant)
-        if (self.private_folder(rows, parent, name) != key
-                or (family and self.private_folder(rows, "0", family) != parent)):
-            raise ZhongyuError("新建目录回读失败")
-        return key
+
+        primary = uuid.uuid5(uuid.NAMESPACE_URL, seed).hex
+        fallback = uuid.uuid5(uuid.NAMESPACE_URL, f"jiashu:retry:v1:{primary}").hex
+        for key in (primary, fallback):
+            if key in occupied:
+                raise ZhongyuDirectoryError(
+                    f"请在平板检查原有的「{name}」目录是否被移动或移入回收站，恢复后同步"
+                )
+            try:
+                await self._call_api(
+                    session, "/CloudNotes/api/Notes/AddOrUpdate",
+                    body={"fileId": key, "fileName": name, "fileUrl": "", "parentId": parent, "type": "0"},
+                    notes=True, instant=instant,
+                )
+            except FolderIdConflict:
+                # A concurrent creator may already have registered the intended folder.
+                # Give the index a chance to catch up before using a second ID.
+                for delay in (0, 0.3):
+                    if delay:
+                        await asyncio.sleep(delay)
+                    existing, occupied = await lookup()
+                    if existing:
+                        return existing
+                    if key in occupied:
+                        raise ZhongyuDirectoryError("原目录已移动或被回收，请在平板核对后同步") from None
+                continue
+
+            confirmed, _ = await lookup()
+            if confirmed != key:
+                raise ZhongyuDirectoryError("新建目录回读失败，请稍后重新登录")
+            return key
+        raise ZhongyuDirectoryError(f"「{name}」的两个目录编号均已被占用，请联系中育核查")
 
     async def ensure_role_folder(self, session, role, family="家书"):
         name = display_signature(role)

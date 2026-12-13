@@ -14,6 +14,8 @@ from app.zhongyu import (
     HttpConfirmationRequired,
     NotesCodec,
     ZhongyuClient,
+    ZhongyuError,
+    ZhongyuSession,
     format_jiashu_title,
 )
 
@@ -185,3 +187,46 @@ async def test_retry_temporary_read_failure_but_send_login_only_once():
         with pytest.raises(httpx.ReadTimeout):
             await ZhongyuClient(ASSETS_DIR, client).login("test", "student", "pwd")
     assert calls == ["GET", "GET", "POST"]
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["message", "msg"])
+@pytest.mark.parametrize("case", ["hidden", "concurrent", "recycled", "unrelated", "both"])
+async def test_folder_conflict_login(field, case):
+    session = ZhongyuSession("sxz", "demo", "https://test.zykj.org", "token", "cli", "123", None)
+    rows = [{"fileId": "root", "parentId": "0", "fileName": "家书", "type": 0, "shared": False}]
+    calls = []
+    codec = NotesCodec()
+
+    def respond(request):
+        if request.url.path.endswith("/GetAll"):
+            return httpx.Response(200, json={"code": 0, "data": {"userId": "123", "noteList": rows}})
+        assert request.url.path.endswith("/Notes/AddOrUpdate")
+        folder = codec.decode(request.content.decode())
+        assert folder["parentId"] == "root" and folder["fileName"] == "妈妈"
+        calls.append(folder["fileId"])
+        if case == "hidden" and len(calls) % 2 == 0:
+            rows.append(dict(folder, shared=False))
+            return httpx.Response(200, json={"code": 0, "data": ""})
+        if case in ("concurrent", "recycled"):
+            rows.append(dict(folder, shared=False, isRecycleBin=case == "recycled"))
+        message = "Duplicate entry 'sensitive' for key 'ezy_notes.PRIMARY'"
+        if case == "unrelated":
+            message = "Duplicate entry 'sensitive' for key 'ezy_notes.other_index'"
+        return httpx.Response(200, json={"code": 9999, field: message})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client = ZhongyuClient(ASSETS_DIR, http)
+        if case in ("unrelated", "both", "recycled"):
+            with pytest.raises(ZhongyuError) as error:
+                await client.ensure_role_folder(session, "mom")
+            assert "sensitive" not in str(error.value)
+            assert len(calls) == (2 if case == "both" else 1)
+            return
+        key = await client.ensure_role_folder(session, "mom")
+        assert key == calls[-1] == await client.ensure_role_folder(session, "mom")
+        assert len(calls) == (2 if case == "hidden" else 1)
+        if case == "hidden":
+            assert calls[0] != calls[1]
+            rows.pop()
+            assert await client.ensure_role_folder(session, "mom") == key
+            assert calls[:2] == calls[2:]
