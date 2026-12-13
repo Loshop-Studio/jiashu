@@ -6,10 +6,11 @@ umask 077
 readonly base=/opt/jiashu-mobile
 readonly unit=jiashu-mobile.service
 readonly app="$base/wechat_server/app"
-readonly revision=916cb746131a5572dedde1681e613b21494556d3
+readonly revision=6cc237d407237c3a3655a4c98c3e0a2966249eec
+readonly previous_zhongyu=d05933c6b3a6b354261cb1249dc7ab22e5ebd232edb325288bcf8badcb737d4d
 files=(mobile.py zhongyu.py)
 old=(f53760caa1cefe3aaf2260758b8426f0b3da466c6b6dcaa1e29f4839f119e47e 22809dc1878c7cf282fdae6a5434c34a9bc6dfedcf43e97f44b550ed02473323)
-new=(7b9b520874c0a6be8de5a3ae17f27e9151989372efd5a4164546ca27a32bb6ac d05933c6b3a6b354261cb1249dc7ab22e5ebd232edb325288bcf8badcb737d4d)
+new=(7b9b520874c0a6be8de5a3ae17f27e9151989372efd5a4164546ca27a32bb6ac 6d67e42459619207d8988c7538e4dac51506193ec8ca10eac0db3231be542d5f)
 stage='' backup='' port='' restore=0
 
 die() { echo "家书更新失败：$*" >&2; exit 1; }
@@ -83,7 +84,8 @@ main() {
         local name=${files[i]}
         [[ -f $app/$name && ! -L $app/$name ]] || die "程序文件缺失或为符号链接：$name"
         current=$(sed 's/\r$//' "$app/$name" | sha256sum | cut -d' ' -f1)
-        [[ $current == "${old[i]}" || $current == "${new[i]}" ]] ||
+        [[ $current == "${old[i]}" || $current == "${new[i]}" ||
+            ( $name == zhongyu.py && $current == "$previous_zhongyu" ) ]] ||
             die "$name 含其他版本或本地修改，请先核对"
         if [[ $current != "${new[i]}" ]]; then changed=1; fi
     done
