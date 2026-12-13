@@ -38,13 +38,15 @@ curl -fsSL https://raw.githubusercontent.com/nickfox395/jiashu/c28713ab367b6b507
 
 ### 更新现有服务，修复网页登录提示
 
-通过一键脚本安装了网页服务 0.1.0 的用户，可在原服务器上执行：
+使用一键安装的网页服务 0.1.0 或上一版登录修复的用户，可在原服务器上执行以下命令。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Loshop-Studio/jiashu/a81211512b01f87e2055e6e93c0775dbb38d3656/update-web-login.sh -o update-web-login.sh && sudo bash update-web-login.sh
+curl -fsSL https://raw.githubusercontent.com/Loshop-Studio/jiashu/2444c33d9a9c580fcd56d7f612addd8f1a064a23/update-web-login.sh -o update-web-login.sh && sudo bash update-web-login.sh
 ```
 
-脚本会核对两个程序文件、备份旧版并重启家书网页服务。启动检查失败时会恢复旧文件。重启后请在网页重新登录。如果仍有报错，页面会显示具体步骤与原因。
+如果中育明确报告目录主键重复，家书会先回读并复用已有的私有目录。确认目标目录和原编号都不可见后，才会用固定备用编号重试一次。其他 9999 错误仍会提示。
+
+脚本会核对两个程序文件、备份旧版并重启家书网页服务。遇到手动修改过的文件时会停止。启动检查失败时会恢复旧文件。重启后请在网页重新登录。如果仍有报错，页面会显示具体步骤与原因。
 
 ### 脚本会安装什么
 

@@ -76,7 +76,7 @@ curl -fsSL https://raw.githubusercontent.com/nickfox395/jiashu/c28713ab367b6b507
 
 命令使用[固定版本的安装脚本](https://github.com/nickfox395/jiashu/blob/c28713ab367b6b507db46e59e1785ef820e0ba35/install.sh)，校验部署包的 SHA-256 后安装并启用开机启动。服务默认只监听本机。端口冲突、服务日志、Docker 部署及原生 iOS 打包见[完整部署教程](uniapp/README.md)。ZIP 内没有签名的 IPA。
 
-已通过一键脚本部署网页 0.1.0 的用户，点「进入家书」遇到笼统报错时，可在原服务器执行[网页登录修复命令](uniapp/README.md#更新现有服务修复网页登录提示)。
+已通过一键脚本部署网页 0.1.0 的用户，点「进入家书」遇到通用错误提示或目录主键冲突时，可在原服务器执行[网页登录修复命令](uniapp/README.md#更新现有服务修复网页登录提示)。
 
 ## Android 常见问题
 
