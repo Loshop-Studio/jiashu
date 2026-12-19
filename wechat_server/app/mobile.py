@@ -9,7 +9,7 @@ import secrets
 import time
 import uuid
 from collections import Counter, defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -36,6 +36,7 @@ class Login(BaseModel):
     password: SecretStr = Field(min_length=1, max_length=256)
     role: Literal["dad", "mom"]
     allow_http: bool = False
+    remember_days: int | None = Field(default=None, strict=True, ge=1, le=90)
 
 
 class Letter(BaseModel):
@@ -49,6 +50,9 @@ class Chat:
     student: ZhongyuSession
     role: str
     expiry: float
+    password: SecretStr | None = field(default=None, repr=False)
+    renewal: asyncio.Lock = field(default_factory=asyncio.Lock)
+    timer: asyncio.TimerHandle | None = None
 
 
 def tree(rows, chat):
@@ -100,6 +104,47 @@ def create_app(zy=None):
     attempts = deque()
     writes = asyncio.Lock()
 
+    def revoke(key):
+        chat = sessions.pop(key, None)
+        if chat is not None:
+            chat.password = None
+            if chat.timer:
+                chat.timer.cancel()
+
+    async def renew(chat, previous):
+        async with chat.renewal:
+            if chat.password is None or chat.expiry <= time.time():
+                raise ZhongyuAuthError("登录已过期，请重新登录")
+            if chat.student is not previous:
+                return  # Another simultaneous request already renewed this session.
+            fresh = await zy.login(
+                previous.school, previous.username, chat.password.get_secret_value(),
+                allow_http=previous.server_base.startswith("http://"),
+                previous_base=previous.server_base,
+            )
+            if (fresh.user_id != previous.user_id or fresh.school != previous.school
+                    or fresh.username != previous.username or chat.password is None
+                    or chat.expiry <= time.time() or (fresh.token_exp and fresh.token_exp <= time.time())):
+                raise ZhongyuAuthError("无法确认登录身份或有效期，请重新登录")
+            chat.student = fresh
+
+    async def authorized(chat, operation, *args, write=False, **kwargs):
+        student = chat.student
+        expired = student.token_exp is not None and student.token_exp <= time.time()
+        if expired:
+            await renew(chat, student)
+            student = chat.student
+        try:
+            return await operation(student, *args, **kwargs)
+        except ZhongyuAuthError:
+            if expired or chat.password is None:
+                raise
+            await renew(chat, student)
+        # A write may already have reached the cloud. Never replay it blindly.
+        if write:
+            raise HTTPException(409, "已恢复登录，请先刷新核对消息再重试")
+        return await operation(chat.student, *args, **kwargs)
+
     @app.middleware("http")
     async def limits(request, call_next):
         if request.method == "POST":
@@ -139,7 +184,7 @@ def create_app(zy=None):
             elif isinstance(exc, ZhongyuDirectoryError):
                 status = 409
             elif isinstance(exc, ZhongyuAuthError):
-                sessions.pop(request.headers.get("authorization"), None)
+                revoke(request.headers.get("authorization"))
                 status = 401
         logging.getLogger(__name__).warning("%s失败 (%d): %s", stage, status, detail)
         return JSONResponse({"detail": f"{stage}：{detail}"}, status)
@@ -148,7 +193,7 @@ def create_app(zy=None):
         key = request.headers.get("authorization")
         chat = sessions.get(key)
         if not chat or chat.expiry <= time.time():
-            sessions.pop(key, None)
+            revoke(key)
             raise HTTPException(401, "登录已过期")
         return chat
 
@@ -159,7 +204,7 @@ def create_app(zy=None):
             attempts.popleft()
         for key in list(sessions):
             if sessions[key].expiry <= now:
-                del sessions[key]
+                revoke(key)
         if len(attempts) >= 20 or len(sessions) >= 256:
             raise HTTPException(429, "登录次数过多，请稍后再试")
         attempts.append(now)
@@ -169,18 +214,23 @@ def create_app(zy=None):
         request.state.stage = f"打开家书 / {display_signature(body.role)}"
         folder = await zy.ensure_role_folder(student, body.role)
         token = secrets.token_urlsafe(32)
-        expiry = min(student.token_exp or now + 86400, now + 86400)
-        sessions["Bearer " + token] = Chat(student, body.role, expiry)
+        key = "Bearer " + token
+        expiry = now + (body.remember_days or 1) * 86400
+        if body.remember_days is None and student.token_exp is not None:
+            expiry = min(expiry, student.token_exp)
+        chat = Chat(student, body.role, expiry, body.password if body.remember_days else None)
+        sessions[key] = chat
+        chat.timer = asyncio.get_running_loop().call_later(max(0, expiry - time.time()), revoke, key)
         return {"token": token, "role": display_signature(body.role), "folder": folder}
 
     @app.delete("/api/session")
     async def logout(request: Request, chat=Depends(identity)):
-        sessions.pop(request.headers["authorization"], None)
+        revoke(request.headers["authorization"])
         return {"ok": True}
 
     @app.get("/api/messages")
     async def messages(chat=Depends(identity)):
-        folder, nodes = tree(await zy.get_all_notes(chat.student), chat)
+        folder, nodes = tree(await authorized(chat, zy.get_all_notes), chat)
         return sorted([{
             "id": key, "topic": "" if n["parentId"] == folder else n["parentId"],
             "title": n.get("fileName") or "无标题", "folder": str(n["type"]) == "0",
@@ -190,16 +240,16 @@ def create_app(zy=None):
 
     @app.get("/api/pages/{key}")
     async def pages(key: str, chat=Depends(identity)):
-        _, nodes = tree(await zy.get_all_notes(chat.student), chat)
+        _, nodes = tree(await authorized(chat, zy.get_all_notes), chat)
         if key not in nodes or str(nodes[key]["type"]) != "12":
             raise HTTPException(404, "笔记已移走或不可用")
-        return await zy.note_pages(chat.student, key)
+        return await authorized(chat, zy.note_pages, key)
 
     async def send(chat, topic, nonce, text, raw=None):
         if not re.fullmatch(r"[a-zA-Z0-9-]{16,64}", nonce):
             raise HTTPException(400, "消息编号无效")
         async with writes:
-            rows = await zy.get_all_notes(chat.student, include_recycled=True)
+            rows = await authorized(chat, zy.get_all_notes, include_recycled=True)
             folder, nodes = tree(rows, chat)
             if topic and (topic not in nodes or str(nodes[topic]["type"]) != "0"):
                 raise HTTPException(404, "话题已移走或不可用")
@@ -213,7 +263,7 @@ def create_app(zy=None):
                 if n.get("parentId") != parent or n.get("fileName") != title or str(n.get("type")) != "12":
                     raise HTTPException(409, "笔记已变化，请刷新核对")
                 if int(n.get("version") or 0) < 1:
-                    await zy._publish_native_note(chat.student, n)
+                    await authorized(chat, zy._publish_native_note, n, write=True)
             else:
                 if raw is not None:
                     png = await asyncio.to_thread(photo_page, raw, chat.role)
@@ -221,16 +271,16 @@ def create_app(zy=None):
                     png = await asyncio.to_thread(render_text_note, text, role=chat.role,
                                                    font_path=os.getenv("FONT_PATH", ""))
                 async def validate_destination():
-                    current = await zy.get_all_notes(chat.student, include_recycled=True)
+                    current = await authorized(chat, zy.get_all_notes, include_recycled=True)
                     current_folder, scope = tree(current, chat)
                     if (current_folder != folder
                             or (topic and str(scope.get(topic, {}).get("type")) != "0")
                             or any(n.get("fileId") == key for n in current)):
                         raise HTTPException(409, "话题或笔记已变化，请刷新核对")
 
-                await zy.create_native_note(chat.student, parent_id=parent, title=title,
-                                            validate_destination=validate_destination,
-                                            page_png=png, file_id=key)
+                await authorized(chat, zy.create_native_note, write=True,
+                                 parent_id=parent, title=title, validate_destination=validate_destination,
+                                 page_png=png, file_id=key)
             return {"id": key}
 
     @app.post("/api/text")

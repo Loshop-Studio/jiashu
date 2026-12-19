@@ -15,12 +15,21 @@
         <input class="field" v-model.trim="form.username" placeholder="孩子的账号" :maxlength="128"/>
         <view class="label">密码</view>
         <input class="field" v-model="password" password placeholder="中育登录密码" :maxlength="256" @confirm="login"/>
+        <view class="remember">
+          <switch :checked="remember" color="#206256" @change="remember=$event.detail.value"/>
+          <text>保持登录</text>
+          <template v-if="remember">
+            <input class="field days" type="number" v-model="days" :maxlength="2" placeholder="30"/>
+            <text>天</text>
+          </template>
+        </view>
+        <view v-if="remember" class="small">可填 1–90 天。家书服务器会在内存中暂存密码，按需自动登录。退出、到期或服务重启后清除。仅在可信设备上开启。</view>
         <view class="risk">
           <switch :checked="allow" color="#206256" @change="allow=$event.detail.value"/>
           <text>允许学校端使用 HTTP。仅在学校要求时开启，该段连接可能暴露账号和密码。</text>
         </view>
         <button class="primary" :loading="busy" :disabled="busy" @click="login">进入家书</button>
-        <view class="foot">登录信息经本站转交中育，本站不保存密码。</view>
+        <view class="foot">{{remember ? "浏览器不保存密码" : "默认最多登录 24 小时，服务器不保存密码"}}</view>
       </view>
     </scroll-view>
 
@@ -85,6 +94,7 @@ const read = k => uni.getStorageSync(prefix+k)
 const save = (k,v) => uni.setStorageSync(prefix+k,v)
 const names = {dad:'爸爸', mom:'妈妈'}
 const form = ref(read('form') || {school:'',username:'',role:'dad'})
+const remember=ref(!!read('days')), days=ref(String(read('days') || 30))
 const password=ref(''), allow=ref(false), auth=ref(read('auth')||null)
 const loading=ref(false), busy=ref(false), error=ref(''), all=ref([]), topic=ref(''), anchor=ref('')
 const draft=ref(''), photo=ref(''), note=ref(null), pages=ref([]), page=ref(0)
@@ -143,7 +153,12 @@ async function run(task){
 function login(){run(async()=>{
   const fields={...form.value}
   if(!fields.school||!fields.username||!password.value) throw Error('请填写学校、账号和密码')
-  const result=await request('login','POST',{...fields,password:password.value,allow_http:allow.value})
+  const duration = remember.value ? Number(days.value) : null
+  if (remember.value && (!Number.isInteger(duration) || duration < 1 || duration > 90)) {
+    throw Error('保持登录时间请填写 1 至 90 的整数天数')
+  }
+  const result=await request('login','POST',{...fields,password:password.value,allow_http:allow.value,remember_days:duration})
+  save('days',duration || 0)
   form.value=fields;password.value='';auth.value=result
   save('form',fields);save('auth',result);seen.value=read(readKey())||{}
   await refresh(true)
@@ -261,6 +276,8 @@ onShow(()=>{
 .roles .chosen,.primary { background:#206256;color:white;border-radius:12px }
 .label { margin:16px 0 6px;font-size:14px;font-weight:600 }
 .field,.composer input { background:white;border:1px solid #dedfd6;border-radius:11px;height:46px;padding:0 14px;font-size:16px }
+.remember { display:flex;align-items:center;gap:10px;margin:16px 0 8px }
+.days { width:54px;text-align:center;padding:0;height:38px }
 .risk { margin:20px 0;color:#6e6a59;font-size:13px;line-height:1.55 }
 .foot,.empty,.pager { text-align:center;padding:20px 0;font-size:13px }
 .empty { margin-top:20vh }

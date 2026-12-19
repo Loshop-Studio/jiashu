@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from app.mobile import create_app, ROOT
-from app.zhongyu import ZhongyuClient, ZhongyuSession, ZhongyuError
+from app.zhongyu import ZhongyuClient, ZhongyuSession, ZhongyuError, ZhongyuAuthError
 
 
 def row(key, parent, name, kind="0"):
@@ -171,3 +171,76 @@ def test_folder_replaced_during_upload_blocks_registration():
     response = client.post("/api/text", headers=headers,
                            json={"nonce": uuid.uuid4().hex, "text": "测试"})
     assert response.status_code == 409
+
+
+def login_for_days(client, days=30):
+    response = client.post("/api/login", json=dict(
+        school="sxz", username="student", password="pwd", role="dad", remember_days=days))
+    assert response.status_code == 200
+    assert "pwd" not in response.text and "secret" not in response.text
+    return {"Authorization": "Bearer " + response.json()["token"]}
+
+
+@pytest.mark.parametrize("days", [0, 91, -1, 1.5, True, "7"])
+def test_remember_range(days):
+    response = TestClient(create_app(Cloud())).post("/api/login", json=dict(
+        school="sxz", username="student", password="pwd", role="dad", remember_days=days))
+    assert response.status_code == 422 and "pwd" not in response.text
+
+
+def test_remember_renews_only_until_requested_deadline(monkeypatch):
+    from types import SimpleNamespace
+    clock = SimpleNamespace(time=lambda: 1000)
+    monkeypatch.setattr("app.mobile.time", clock)
+    cloud = Cloud()
+    first = ZhongyuSession("sxz", "student", "https://test.zykj.org", "old", "", "123", 1060)
+    fresh = ZhongyuSession("sxz", "student", first.server_base, "new", "", "123", None)
+    cloud.login = AsyncMock(side_effect=[first, fresh])
+    with TestClient(create_app(cloud)) as client:
+        headers = login_for_days(client, 7)
+        clock.time = lambda: 1000 + 3 * 86400
+        assert client.get("/api/messages", headers=headers).status_code == 200
+        assert cloud.login.await_count == 2
+        assert cloud.login.await_args.kwargs["allow_http"] is False
+        clock.time = lambda: 1000 + 7 * 86400
+        assert client.get("/api/messages", headers=headers).status_code == 401
+        assert cloud.login.await_count == 2
+
+
+def test_early_token_rejection_renews_reads_and_logout_revokes():
+    cloud = Cloud()
+    cloud.login = AsyncMock(wraps=cloud.login)
+    client = TestClient(create_app(cloud))
+    headers = login_for_days(client)
+    cloud.get_all_notes = AsyncMock(side_effect=[ZhongyuAuthError("expired"), cloud.rows])
+    assert client.get("/api/messages", headers=headers).status_code == 200
+    assert cloud.login.await_count == 2
+    assert client.delete("/api/session", headers=headers).status_code == 200
+    assert client.get("/api/messages", headers=headers).status_code == 401
+    assert cloud.login.await_count == 2
+
+
+def test_default_session_does_not_reuse_password():
+    cloud = Cloud()
+    cloud.login = AsyncMock(wraps=cloud.login)
+    client = TestClient(create_app(cloud))
+    headers, _ = login(client, "mom")
+    cloud.get_all_notes = AsyncMock(side_effect=ZhongyuAuthError("expired"))
+    assert client.get("/api/messages", headers=headers).status_code == 401
+    assert cloud.login.await_count == 1
+
+
+def test_renewal_never_switches_students_or_replays_writes():
+    cloud = Cloud()
+    client = TestClient(create_app(cloud))
+    headers = login_for_days(client)
+    cloud.create_native_note = AsyncMock(side_effect=ZhongyuAuthError("expired"))
+    response = client.post("/api/text", headers=headers, json={"text": "你好", "nonce": uuid.uuid4().hex})
+    assert response.status_code == 409 and cloud.create_native_note.await_count == 1
+    assert client.get("/api/messages", headers=headers).status_code == 200
+    cloud.get_all_notes = AsyncMock(side_effect=ZhongyuAuthError("expired"))
+    cloud.login = AsyncMock(return_value=ZhongyuSession(
+        "sxz", "student", "https://test.zykj.org", "token", "", "another", None))
+    assert client.get("/api/messages", headers=headers).status_code == 401
+    assert client.get("/api/messages", headers=headers).status_code == 401
+    assert cloud.login.await_count == 1
