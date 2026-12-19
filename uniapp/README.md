@@ -14,39 +14,47 @@
 
 每个身份的目录在该身份首次使用时创建。路由按云笔记的父目录判断。共用学生账号的人可以切换身份，目录划分不提供独立的家长访问权限。旧版共用目录不自动搬迁，仍可在平板阅读。请让家长统一使用新版，旧客户端仍会读取整个家书目录。
 
-网页保留学校、账号、身份、未读状态和临时登录凭证。服务端只在内存保留中育会话，密码只用于当次登录。登录最多保持 24 小时，中育会话过期、服务重启或退出后需要重新登录。关闭网页后没有后台推送。首版可进入已有话题，创建话题、编辑笔记和查看 PDF 请使用 Android。发送超时先刷新，当前页面内保持同一条消息重试会沿用消息编号。手机和浏览器分别保存已读状态。
+**误删文件夹后怎么办？** 在平板原位置按原名重建私有文件夹，例如 `家书 / 爸爸`，同步中育云笔记，再在家书点「同步」或「刷新」。同一层只保留一个同名目录。重建话题时要保留原来的「爸爸：」或「妈妈：」前缀。重建目录不会恢复已删除的笔记。
+
+网页保留学校、账号、身份、未读状态和临时登录凭证。默认最多登录 24 小时，中育凭证提前失效时需重新登录。关闭网页后没有后台推送。首版可进入已有话题，创建话题、编辑笔记和查看 PDF 请使用 Android。发送超时先刷新，当前页面内保持同一条消息重试会沿用消息编号。手机和浏览器分别保存已读状态。
+
+**在 iPhone 上减少重复登录**
+
+在登录页开启「保持登录」，填写 1 至 90 天的整数（预填 30 天），再点「进入家书」。从本次登录开始计时，到期后重新输入密码。需要更改天数时，先退出再登录。网页会记住上次选的天数。
+
+仅在可信设备和服务器上开启。开启后，家书服务器在内存中暂存密码，中育凭证过期时会尝试自动登录。家书不会把密码写入浏览器存储或服务器磁盘。主动退出、到期或服务重启会清除会话。学校要求验证或密码变化时需手动登录。
 
 ## 一键部署到 Linux
 
-服务器需安装 Ubuntu 24.04 或 Debian 12、systemd、curl 和 iproute2，能访问 GitHub、系统软件源和 PyPI。用有 sudo 权限的账号登录服务器。可先[阅读脚本](../install.sh)，再按站点情况选择一条命令。命令固定到安装脚本的提交，下载家书 0.1.0 部署包并核对 SHA-256。
+服务器需安装 Ubuntu 24.04 或 Debian 12、systemd、curl 和 iproute2，能访问 GitHub、系统软件源和 PyPI。用有 sudo 权限的账号登录服务器。可先[阅读脚本](../install.sh)，再按站点情况选择一条命令。命令固定到安装脚本的提交，下载家书 0.1.1 部署包并核对 SHA-256。
 
 **已有 HTTPS 站点**，在服务器上运行下面的命令，再把家书域名的全部请求反向代理到 `127.0.0.1:8000`。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nickfox395/jiashu/c28713ab367b6b507db46e59e1785ef820e0ba35/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/nickfox395/jiashu/9c43129752615fe8ac6112b1f2ffb45e20a4ca02/install.sh | sudo bash
 ```
 
 **需要自动配置 HTTPS**，先把域名解析到服务器，确认公网 TCP 80、443 可达且未占用。将下面的 `letters.example.com` 换成自己的域名，执行这一条即可。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nickfox395/jiashu/c28713ab367b6b507db46e59e1785ef820e0ba35/install.sh | sudo bash -s -- --domain letters.example.com
+curl -fsSL https://raw.githubusercontent.com/nickfox395/jiashu/9c43129752615fe8ac6112b1f2ffb45e20a4ca02/install.sh | sudo bash -s -- --domain letters.example.com
 ```
 
 - 仅校验包时，将命令中竖线右侧替换为 `bash -s -- --check`。无需 sudo，不写入服务或系统配置。
 - 本机 8000 已被占用时，在竖线右侧使用 `sudo bash -s -- --port 8090`。可同时加 `--domain 你的域名`。已有代理请将上游端口一并改为 8090。
 - 个人仓库无法访问时，可把脚本地址里的 `nickfox395` 改为 `Loshop-Studio`。脚本下载 ZIP 失败也会尝试工作室镜像，校验值相同。
 
-### 更新现有服务，修复网页登录提示
+### 升级已有网页服务
 
-使用一键安装的网页服务 0.1.0 或上一版登录修复的用户，可在原服务器上执行以下命令。
+如果使用一键脚本安装了 0.1.0，包括应用过官方登录修复的版本，在原服务器上运行以下命令。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Loshop-Studio/jiashu/2444c33d9a9c580fcd56d7f612addd8f1a064a23/update-web-login.sh -o update-web-login.sh && sudo bash update-web-login.sh
+curl -fL --retry 3 https://github.com/Loshop-Studio/jiashu/releases/download/v0.3.16/update-jiashu-folders.sh -o update-jiashu-folders.sh && sudo bash update-jiashu-folders.sh
 ```
 
 如果中育明确报告目录主键重复，家书会先回读并复用已有的私有目录。确认目标目录和原编号都不可见后，才会用固定备用编号重试一次。其他 9999 错误仍会提示。
 
-脚本会核对两个程序文件、备份旧版并重启家书网页服务。遇到手动修改过的文件时会停止。启动检查失败时会恢复旧文件。重启后请在网页重新登录。如果仍有报错，页面会显示具体步骤与原因。
+脚本会核对程序和网页文件、备份旧版并重启家书网页服务。遇到手动修改过的文件时会停止。启动检查失败时会恢复旧文件。重启后请在网页重新登录。如果仍有报错，页面会显示具体步骤与原因。
 
 ### 脚本会安装什么
 

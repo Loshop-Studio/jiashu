@@ -8,9 +8,9 @@
 
 | 你要做什么 | 从这里开始 |
 | --- | --- |
-| Android 手机收发家书 | [下载 0.3.15 ARM64 APK](https://github.com/nickfox395/jiashu/releases/download/v0.3.15/jiashu-0.3.15-arm64-v8a-2019.apk) · [工作室下载](https://github.com/Loshop-Studio/jiashu/releases/download/v0.3.15/jiashu-0.3.15-arm64-v8a-2019.apk) · 版本码 2019，Android 7.0 及以上 |
+| Android 手机收发家书 | [下载 0.3.16 ARM64 APK](https://github.com/nickfox395/jiashu/releases/download/v0.3.16/jiashu-0.3.16-arm64-v8a-2020.apk) · [工作室下载](https://github.com/Loshop-Studio/jiashu/releases/download/v0.3.16/jiashu-0.3.16-arm64-v8a-2020.apk) · 版本码 2020，Android 7.0 及以上 |
 | iPhone 收发家书 | 用 Safari 打开家里部署的 HTTPS 网址 · [看网页操作图](#iphone-怎么用) |
-| 为 iPhone 搭建服务 | [一键安装](#服务器一键安装) · [下载部署包 0.1.0](https://github.com/nickfox395/jiashu/releases/download/v0.3.15/jiashu-mobile-0.1.0.zip) · [工作室下载](https://github.com/Loshop-Studio/jiashu/releases/download/v0.3.15/jiashu-mobile-0.1.0.zip) |
+| 为 iPhone 搭建服务 | [一键安装](#服务器一键安装) · [下载部署包 0.1.1](https://github.com/nickfox395/jiashu/releases/download/v0.3.16/jiashu-mobile-0.1.1.zip) · [工作室下载](https://github.com/Loshop-Studio/jiashu/releases/download/v0.3.16/jiashu-mobile-0.1.1.zip) |
 | 孩子在平板上回信 | [找到收件人和话题](#孩子怎么回信) |
 
 Android 可直接连接中育。只有使用 iPhone 网页版时才需要搭建网页服务。以下截图来自家书界面，账号、对话和笔记均为示例。
@@ -40,6 +40,8 @@ Android 可直接连接中育。只有使用 iPhone 网页版时才需要搭建�
 
 每个身份首次使用时才会创建自己的目录。孩子也可以在原笔记上续写，Android 同步后会显示「笔记有更新」。共用学生账号的人可以切换身份，目录只用于分流消息。
 
+**误删文件夹后怎么办？** 在平板原位置按原名重建私有文件夹，例如 `家书 / 爸爸`，同步中育云笔记，再在家书点「同步」或「刷新」。同一层只保留一个同名目录。重建话题时要保留原来的「爸爸：」或「妈妈：」前缀。重建目录不会恢复已删除的笔记。
+
 ## Android 阅读和修改笔记
 
 <img src="docs/images/android-note.png" width="680" alt="左图显示笔记标题、右上角的修改按钮和底部页码 1/2。右图在第一页画了勾，可以选择画笔、涂白或文字，点右上角保存。">
@@ -56,7 +58,7 @@ Android 可直接连接中育。只有使用 iPhone 网页版时才需要搭建�
 2. 选身份并登录，在首页或已有话题发文字和图片。点红星旁的回信看正文，左右滑动翻页，点页面放大。
 3. 点「刷新」收信。聊天页在前台时每 3 分钟自动刷新，关闭后没有后台推送。创建话题、编辑正文和查看 PDF 请用 Android。
 
-网页版保留学校、账号和临时登录凭证，服务端不保存密码。会话最长 24 小时，服务重启或中育会话过期后需重新登录。只在信任的服务器上输入账号密码。
+网页版默认最多登录 24 小时。想减少重复登录，可在登录页开启「保持登录」，填写 1 至 90 天（预填 30 天）。开启后服务器在内存中暂存密码以便自动续登，仅在可信设备和服务器上使用。到期、主动退出或服务重启后需要重新登录。
 
 ## 服务器一键安装
 
@@ -65,18 +67,24 @@ Android 可直接连接中育。只有使用 iPhone 网页版时才需要搭建�
 **已有 HTTPS 站点**，在服务器上运行下面的命令，再把家书域名的全部请求反向代理到 `127.0.0.1:8000`。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nickfox395/jiashu/c28713ab367b6b507db46e59e1785ef820e0ba35/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/nickfox395/jiashu/9c43129752615fe8ac6112b1f2ffb45e20a4ca02/install.sh | sudo bash
 ```
 
 **需要自动配置 HTTPS**，先把域名解析到服务器，确认公网 TCP 80、443 可达且未占用。将下面的 `letters.example.com` 换成自己的域名，执行这一条即可。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nickfox395/jiashu/c28713ab367b6b507db46e59e1785ef820e0ba35/install.sh | sudo bash -s -- --domain letters.example.com
+curl -fsSL https://raw.githubusercontent.com/nickfox395/jiashu/9c43129752615fe8ac6112b1f2ffb45e20a4ca02/install.sh | sudo bash -s -- --domain letters.example.com
 ```
 
-命令使用[固定版本的安装脚本](https://github.com/nickfox395/jiashu/blob/c28713ab367b6b507db46e59e1785ef820e0ba35/install.sh)，校验部署包的 SHA-256 后安装并启用开机启动。服务默认只监听本机。端口冲突、服务日志、Docker 部署及原生 iOS 打包见[完整部署教程](uniapp/README.md)。ZIP 内没有签名的 IPA。
+命令使用[固定版本的安装脚本](https://github.com/nickfox395/jiashu/blob/9c43129752615fe8ac6112b1f2ffb45e20a4ca02/install.sh)，校验部署包的 SHA-256 后安装并启用开机启动。服务默认只监听本机。端口冲突、服务日志、Docker 部署及原生 iOS 打包见[完整部署教程](uniapp/README.md)。ZIP 内没有签名的 IPA。
 
-已通过一键脚本部署网页 0.1.0 的用户，点「进入家书」遇到通用错误提示或目录主键冲突时，可在原服务器执行[网页登录修复命令](uniapp/README.md#更新现有服务修复网页登录提示)。
+### 已有网页服务一键升级
+
+使用一键安装脚本部署的 0.1.0 可在原服务器上运行以下命令。升级后刷新网页并重新登录一次，按需开启「保持登录」。[备份与回滚说明](uniapp/README.md#升级已有网页服务)
+
+```bash
+curl -fL --retry 3 https://github.com/Loshop-Studio/jiashu/releases/download/v0.3.16/update-jiashu-folders.sh -o update-jiashu-folders.sh && sudo bash update-jiashu-folders.sh
+```
 
 ## Android 常见问题
 
