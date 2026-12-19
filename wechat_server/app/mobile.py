@@ -48,14 +48,15 @@ class Letter(BaseModel):
 class Chat:
     student: ZhongyuSession
     role: str
-    folder: str
     expiry: float
 
 
 def tree(rows, chat):
     family = ZhongyuClient.private_folder(rows, "0", "家书")
-    if not family or ZhongyuClient.private_folder(rows, family, display_signature(chat.role)) != chat.folder:
-        raise HTTPException(409, "身份目录已移动，请恢复后重试")
+    name = display_signature(chat.role)
+    folder = family and ZhongyuClient.private_folder(rows, family, name)
+    if not folder:
+        raise HTTPException(409, f"找不到「家书 / {name}」，请在平板恢复或按原名重建后刷新")
     counts = Counter(str(n.get("fileId")) for n in rows)
     children = defaultdict(list)
     for n in rows:
@@ -66,17 +67,17 @@ def tree(rows, chat):
                 and str(n.get("type")) in ("0", "12")):
             children[n.get("parentId")].append(n)
     found = {}
-    queue = deque([(chat.folder, 0)])
+    queue = deque([(folder, 0)])
     while queue:
         parent, depth = queue.popleft()
         for n in children[parent]:
             key = n["fileId"]
-            if key in found or key == chat.folder or depth >= 64:
+            if key in found or key == folder or depth >= 64:
                 continue
             found[key] = n
             if str(n["type"]) == "0":
                 queue.append((key, depth + 1))
-    return found
+    return folder, found
 
 
 def photo_page(raw, role):
@@ -169,7 +170,7 @@ def create_app(zy=None):
         folder = await zy.ensure_role_folder(student, body.role)
         token = secrets.token_urlsafe(32)
         expiry = min(student.token_exp or now + 86400, now + 86400)
-        sessions["Bearer " + token] = Chat(student, body.role, folder, expiry)
+        sessions["Bearer " + token] = Chat(student, body.role, expiry)
         return {"token": token, "role": display_signature(body.role), "folder": folder}
 
     @app.delete("/api/session")
@@ -179,9 +180,9 @@ def create_app(zy=None):
 
     @app.get("/api/messages")
     async def messages(chat=Depends(identity)):
-        nodes = tree(await zy.get_all_notes(chat.student), chat)
+        folder, nodes = tree(await zy.get_all_notes(chat.student), chat)
         return sorted([{
-            "id": key, "topic": "" if n["parentId"] == chat.folder else n["parentId"],
+            "id": key, "topic": "" if n["parentId"] == folder else n["parentId"],
             "title": n.get("fileName") or "无标题", "folder": str(n["type"]) == "0",
             "time": str(n.get("createTime") or ""),
             "version": str(n.get("version", "")) + ":" + str(n.get("updateTime", "")),
@@ -189,7 +190,7 @@ def create_app(zy=None):
 
     @app.get("/api/pages/{key}")
     async def pages(key: str, chat=Depends(identity)):
-        nodes = tree(await zy.get_all_notes(chat.student), chat)
+        _, nodes = tree(await zy.get_all_notes(chat.student), chat)
         if key not in nodes or str(nodes[key]["type"]) != "12":
             raise HTTPException(404, "笔记已移走或不可用")
         return await zy.note_pages(chat.student, key)
@@ -199,13 +200,13 @@ def create_app(zy=None):
             raise HTTPException(400, "消息编号无效")
         async with writes:
             rows = await zy.get_all_notes(chat.student, include_recycled=True)
-            nodes = tree(rows, chat)
+            folder, nodes = tree(rows, chat)
             if topic and (topic not in nodes or str(nodes[topic]["type"]) != "0"):
                 raise HTTPException(404, "话题已移走或不可用")
-            parent = topic or chat.folder
+            parent = topic or folder
             digest = hashlib.sha256(raw if raw is not None else text.encode()).hexdigest()
             key = uuid.uuid5(uuid.NAMESPACE_URL,
-                f"jiashu:mobile:{chat.folder}:{parent}:{nonce}:{raw is not None}:{digest}").hex
+                f"jiashu:mobile:{folder}:{parent}:{nonce}:{raw is not None}:{digest}").hex
             title = format_jiashu_title(chat.role, text)
             if any(n.get("fileId") == key for n in rows):
                 n = nodes.get(key, {})
@@ -221,8 +222,9 @@ def create_app(zy=None):
                                                    font_path=os.getenv("FONT_PATH", ""))
                 async def validate_destination():
                     current = await zy.get_all_notes(chat.student, include_recycled=True)
-                    scope = tree(current, chat)
-                    if ((topic and str(scope.get(topic, {}).get("type")) != "0")
+                    current_folder, scope = tree(current, chat)
+                    if (current_folder != folder
+                            or (topic and str(scope.get(topic, {}).get("type")) != "0")
                             or any(n.get("fileId") == key for n in current)):
                         raise HTTPException(409, "话题或笔记已变化，请刷新核对")
 

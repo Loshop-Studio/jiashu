@@ -152,17 +152,46 @@ function logout(){uni.showModal({title:'退出登录？',content:'未发送的�
   if(r.confirm)run(async()=>{try{await request('session','DELETE')}finally{clear()}})
 }})}
 async function bottom(){anchor.value=''; await nextTick();anchor.value='end'}
+// Match each component separately so folders in different branches stay distinct.
+function replacementTopic(id, previous, rows) {
+  const folders = new Map(previous.filter(m => m.folder).map(m => [m.id, m]))
+  const path = []
+  while (id) {
+    const folder = folders.get(id)
+    if (!folder || path.length >= 64) return ''
+    path.unshift(folder.title)
+    id = folder.topic
+  }
+  let parent = ''
+  for (const name of path) {
+    const matches = rows.filter(m => m.folder && m.topic === parent && m.title === name)
+    if (matches.length !== 1) return ''
+    parent = matches[0].id
+  }
+  return parent
+}
+function resolveTopic(rows) {
+  const id = topic.value
+  if (!id || rows.some(m => m.folder && m.id === id)) return id
+  return replacementTopic(id, all.value, rows)
+}
 async function refresh(scroll){
   const n=++seq
   loading.value=true
   try{
     const rows=await request('messages')
     if(n!==seq)return
-    all.value=rows
-    if(topic.value&&!current.value){
-      topic.value='';photo.value='';draft.value=''
-      warn('话题已移走，请重新选择收件目录')
+    const next = resolveTopic(rows)
+    error.value=''
+    if (next !== topic.value) {
+      if (!next && (photo.value || draft.value)) {
+        warn('找不到唯一的原话题，草稿已保留。请在平板核对目录后刷新')
+        return
+      }
+      topic.value = next
+      if (!next) warn('话题已变化，请重新选择收件目录')
     }
+    all.value=rows
     if(scroll) await bottom()
   }catch(e){if(n===seq||!auth.value)warn(e.message)}
   finally{if(n===seq)loading.value=false}
@@ -173,6 +202,13 @@ function choose(){uni.chooseImage({count:1,sourceType:['album'],sizeType:['compr
 function send(){run(async()=>{
   const file=photo.value,text=draft.value.trim()
   if(!file&&!text)return
+  if (topic.value) {
+    const rows = await request('messages')
+    const next = resolveTopic(rows)
+    if (!next) throw Error('找不到唯一的原话题，请核对目录后刷新')
+    topic.value = next
+    all.value = rows
+  }
   const key=JSON.stringify([topic.value,file||text,!!file])
   if(retry?.key!==key)retry={key,nonce:Date.now()+'-'+Math.random().toString(36).slice(2).padEnd(10,'0')}
   const data={topic:topic.value,nonce:retry.nonce}

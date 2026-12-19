@@ -68,6 +68,33 @@ class TopicView {
   TopicView(this.messages);
   List<Message> children(String topic) =>
       messages.where((m) => m.topicId == topic).toList();
+  // Only a complete, unambiguous path may replace a deleted topic.
+  // Preserve the sender prefix as part of the actual cloud folder name.
+  String? replacementFor(String id) {
+    if (folders[id]?.deleted != true) return null;
+    final chain = path(id);
+    if (chain.isEmpty || folders[chain.first]!.topicId.isNotEmpty) return null;
+    String title(Message m) => switch (m.role) {
+      'dad' => '爸爸：${m.text}',
+      'mom' => '妈妈：${m.text}',
+      _ => m.text,
+    };
+    var parent = '';
+    for (final oldId in chain) {
+      final old = folders[oldId]!;
+      final matches = folders.values.where(
+        (m) =>
+            !m.deleted &&
+            m.status == 'synced' &&
+            m.topicId == parent &&
+            title(m) == title(old),
+      );
+      if (matches.length != 1) return null;
+      parent = matches.single.remoteId;
+    }
+    return parent;
+  }
+
   List<String> path(String topic) {
     final result = <String>[], seen = <String>{};
     while (topic.isNotEmpty && seen.add(topic) && result.length < 64) {

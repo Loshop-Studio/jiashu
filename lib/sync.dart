@@ -304,18 +304,20 @@ class SyncEngine {
       await store.markUnavailable(tree.nodes.keys.toSet());
       await store.set('treeBaseline', '1');
       await store.set('baseline', '1');
-      final pending = (await store.messages())
-          .where(
-            (m) =>
-                !Store.isHidden(m, hidden) &&
-                (m.status == 'queued' || m.status == 'uncertain'),
-          )
+      final topics = TopicView(await store.visibleMessages());
+      final pending = topics.messages
+          .where((m) => m.status == 'queued' || m.status == 'uncertain')
           .toList();
       while (pending.isNotEmpty) {
         var progressed = false;
         for (final m in List<Message>.of(pending)) {
           await checkpoint();
-          final target = m.topicId.isEmpty ? folder : m.topicId;
+          // Never transfer an uncertain upload or a page edit to another object.
+          final replacement = m.status == 'queued' && m.topicId.isNotEmpty
+              ? topics.replacementFor(m.topicId)
+              : null;
+          final destination = replacement ?? m.topicId;
+          final target = destination.isEmpty ? folder : destination;
           var fileId = remoteId(m);
           final targetBlocked = (await store.messages()).any(
             (p) =>
@@ -383,6 +385,7 @@ class SyncEngine {
           await store.put(
             Message.fromRow({
               ...m.withStatus('uncertain').row(session.account),
+              'topicId': destination,
               'remoteId': fileId,
             }),
           );
@@ -441,7 +444,7 @@ class SyncEngine {
               time: m.time,
               kind: m.kind,
               remoteId: fileId,
-              topicId: m.topicId,
+              topicId: destination,
               images: result?.images ?? [],
               resourceCheckedAt: now,
               bodyDigest: result?.digest ?? '',

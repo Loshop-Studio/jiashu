@@ -130,3 +130,44 @@ def test_directory_failure_after_login_and_recovery():
     assert "打开家书 / 妈妈" in response.json()["detail"] and "多个" in response.json()["detail"]
     cloud.rows.pop()
     assert client.post("/api/login", json=data).json()["folder"] == "a"
+
+
+def test_login_survives_recreated_folder_path():
+    cloud = Cloud()
+    client = TestClient(create_app(cloud))
+    headers, old = login(client, "dad")
+    cloud.rows.extend([row("old-note", old, "原来的回信", "12")])
+    for item in cloud.rows:
+        item["isRecycleBin"] = True
+    assert client.get("/api/messages", headers=headers).status_code == 409
+    cloud.rows.extend([
+        row("family2", "0", "家书"), row("dad2", "family2", "爸爸"),
+        row("mom2", "family2", "妈妈"), row("other", "mom2", "妈妈的消息", "12"),
+        row("reply", "dad2", "爸爸的消息", "12"),
+    ])
+    messages = client.get("/api/messages", headers=headers).json()
+    assert [(m["id"], m["topic"]) for m in messages] == [("reply", "")]
+    assert client.get("/api/pages/old-note", headers=headers).status_code == 404
+    assert client.get("/api/pages/reply", headers=headers).status_code == 200
+    data = {"nonce": uuid.uuid4().hex, "text": "测试"}
+    assert client.post("/api/text", headers=headers, json=data).status_code == 200
+    assert cloud.uploads[-1]["parentId"] == "dad2"
+    cloud.rows.append(row("duplicate", "family2", "爸爸"))
+    assert client.get("/api/messages", headers=headers).status_code == 409
+
+
+def test_folder_replaced_during_upload_blocks_registration():
+    cloud = Cloud()
+    client = TestClient(create_app(cloud))
+    headers, old = login(client, "mom")
+
+    async def replace_and_check(session, *, validate_destination, **kwargs):
+        folder = next(n for n in cloud.rows if n["fileId"] == old)
+        folder["fileId"] = "mom2"
+        await validate_destination()
+        pytest.fail("registered under replaced folder")
+
+    cloud.create_native_note = replace_and_check
+    response = client.post("/api/text", headers=headers,
+                           json={"nonce": uuid.uuid4().hex, "text": "测试"})
+    assert response.status_code == 409

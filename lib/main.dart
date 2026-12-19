@@ -507,7 +507,19 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         ls = await store!.setting('lastSync');
     if (!mounted || !active || generation != refreshGeneration) return;
     setState(() {
+      final previous = topics;
       messages = list;
+      if (topicId.isNotEmpty && currentTopic?.deleted == true) {
+        final replacement = topics.replacementFor(topicId);
+        // The deletion and recreation can arrive in separate syncs. Keep
+        // historical topics readable when the user explicitly opens one.
+        if (replacement != null &&
+            previous.replacementFor(topicId) == null &&
+            (drafts[replacement] ?? '').isEmpty) {
+          drafts.remove(topicId);
+          topicId = replacement;
+        }
+      }
       unread = list.where((m) => m.unread).length;
       notesStatus = ns ?? notesStatus;
       lastSync = ls == null

@@ -29,14 +29,18 @@ String? privateFolder(
   return id;
 }
 
+String? findRoleFolder(List<Map<String, dynamic>> notes, Session session) {
+  final root = privateFolder(notes, '0', '家书');
+  return root == null ? null : privateFolder(notes, root, session.roleName);
+}
+
 void verifyRoleFolder(
   List<Map<String, dynamic>> notes,
   Session session,
   String id,
 ) {
-  final root = privateFolder(notes, '0', '家书');
-  if (root == null || privateFolder(notes, root, session.roleName) != id) {
-    throw const ApiFailure('身份目录已更名、移走或删除，请恢复后重试');
+  if (findRoleFolder(notes, session) != id) {
+    throw const ApiFailure('身份目录已变化，请重新同步');
   }
 }
 
@@ -48,10 +52,17 @@ Future<({String id, List<Map<String, dynamic>> notes})> ensureRoleFolder(
 ) async {
   final session = api.session;
   final cached = await store.setting('folder');
-  if (cached != null && cached.isNotEmpty) {
-    verifyRoleFolder(notes, session, cached);
-    return (id: cached, notes: notes);
+  // Resolve the live path on each sync. The cached ID is only a snapshot
+  // for readers and editors that must detect a change during an operation.
+  final current = findRoleFolder(notes, session);
+  if (current != null) {
+    if (current != cached) await store.set('folder', current);
+    return (id: current, notes: notes);
   }
+  if (cached != null && cached.isNotEmpty) {
+    throw ApiFailure('找不到「家书 / ${session.roleName}」，请在平板恢复或按原名重建后同步');
+  }
+
   Future<String> ensure(String parent, String name, String seed) async {
     final existing = privateFolder(notes, parent, name);
     if (existing != null) return existing;

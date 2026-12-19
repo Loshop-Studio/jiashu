@@ -151,6 +151,74 @@ void main() {
       expect(server.noteWrites, 1);
     },
   );
+  test('A recycled role folder is ignored even if its ID is cached', () async {
+    await engine.run();
+    server.records.last['isRecycleBin'] = 1;
+    final draft = await engine.enqueue('保留到重建后再发');
+    await engine.run();
+    expect(server.noteWrites, 0);
+    expect((await store.get(draft))!.status, 'queued');
+    server.records.add(node('newDad', 'family', '爸爸', topic: true));
+    await engine.run();
+    expect(server.noteWrites, 1);
+    expect(server.records.last['parentId'], 'newDad');
+    expect(await store.setting('folder'), 'newDad');
+  });
+
+  test('Recreated family and role folders replace the cached ID', () async {
+    await engine.run();
+    final draft = await engine.enqueue('给新目录的消息');
+    server.records.clear();
+    server.records.addAll([
+      node('family2', '0', '家书', topic: true),
+      node('dad2', 'family2', '爸爸', topic: true),
+      node('mom2', 'family2', '妈妈', topic: true),
+      node('reply', 'dad2', '给爸爸的回信'),
+      node('other', 'mom2', '给妈妈的回信'),
+    ]);
+    await engine.run();
+    expect(await store.setting('folder'), 'dad2');
+    expect(
+      server.records.singleWhere((n) => n['fileId'] == draft)['parentId'],
+      'dad2',
+    );
+    expect((await store.messages()).map((m) => m.text), contains('给爸爸的回信'));
+    expect(
+      (await store.messages()).map((m) => m.text),
+      isNot(contains('给妈妈的回信')),
+    );
+    expect(server.folderWrites, 0);
+    server.records.add(node('duplicate', 'family2', '爸爸', topic: true));
+    await engine.enqueue('同名先别发送');
+    await engine.run();
+    expect(server.noteWrites, 1);
+  });
+
+  test(
+    'Queued messages follow a uniquely recreated nested topic path',
+    () async {
+      server.records.addAll([
+        node('oldA', 'root', '周末', topic: true),
+        node('oldB', 'oldA', '计划', topic: true),
+      ]);
+      await engine.run();
+      final draft = await engine.enqueue('周六去看书', topicId: 'oldB');
+      server.records.removeWhere((n) => ['oldA', 'oldB'].contains(n['fileId']));
+      server.records.addAll([
+        node('newA', 'root', '周末', topic: true),
+        node('newB', 'newA', '计划', topic: true),
+        node('different', 'root', '计划', topic: true),
+      ]);
+      await engine.run();
+      expect((await store.get(draft))!.topicId, 'newB');
+      expect(
+        server.records.singleWhere((n) => n['fileId'] == draft)['parentId'],
+        'newB',
+      );
+      expect(server.noteWrites, 1);
+    },
+  );
+
   Future<Message> remote(String id) async => (await store.messages())
       .singleWhere((m) => m.remoteId == id && !m.isUpdate);
 
