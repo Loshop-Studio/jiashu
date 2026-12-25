@@ -2,21 +2,23 @@
 
 首版包含 uni-app 网页、iOS App 源码和独立的 FastAPI 服务。网页和服务部署在同一 HTTPS 域名下。仅使用网页时，不需要微信公众平台账号、DCloud 账号或 Apple 开发者账号。Android 仍直接连接中育。
 
+本页适用于家书网页端 0.1.2。
+
 ## 家长和孩子怎么用
 
 <img src="../docs/images/iphone.png" width="680" alt="家书网页登录与收发消息示例，红星表示未读。">
 
 1. 用 iPhone 的 Safari 打开家里部署的家书网址，可以通过「分享 → 添加到主屏幕」创建图标。
 2. 选择爸爸或妈妈，输入学校代码、孩子的中育账号和密码。只在信任的服务器上登录。学校网关仅返回 HTTP 时，确认风险后可单独允许学校这一段使用 HTTP。
-3. 在首页写日常消息，或点已有话题进入子目录。每条文字最多 60 字。点「图片」，选图确认后发送。支持 JPEG、PNG、WebP，最大 10 MB。iPhone 原图若为 HEIC，请先导出为 JPEG。
-4. 孩子打开中育云笔记并同步，进入「家书 / 爸爸」或「家书 / 妈妈」。给谁回信就在哪个目录或它的话题里新建笔记，写完保存并同步。
-5. 家长点「刷新」。聊天界面在前台时每 3 分钟自动刷新。红星表示未读，点开气泡可看正文，左右滑动翻页，点击页面放大。话题有未读子消息时也会显示星号。
+3. 在首页输入首条消息，点「新会话」创建笔记。继续聊天时点开已有笔记，点「回复」把文字或图片追加到末尾。每条文字最多 60 字。点「图片」，选图确认后发送。支持 JPEG、PNG、WebP，最大 10 MB。iPhone 原图若为 HEIC，请先导出为 JPEG。
+4. 孩子打开中育云笔记并同步，进入「家书 / 爸爸」或「家书 / 妈妈」。打开对应的笔记，在末尾新建一页回信，写完保存并同步。
+5. 家长点「刷新」。聊天界面在前台时每 3 分钟自动刷新。红星表示未读，点开气泡可看正文，左右滑动翻页，点击页面放大。进入笔记时默认显示最新一页。页面打开时会检查新页并在顶部提示。
 
 每个身份的目录在该身份首次使用时创建。路由按云笔记的父目录判断。共用学生账号的人可以切换身份，目录划分不提供独立的家长访问权限。旧版共用目录不自动搬迁，仍可在平板阅读。请让家长统一使用新版，旧客户端仍会读取整个家书目录。
 
-**误删文件夹后怎么办？** 在平板原位置按原名重建私有文件夹，例如 `家书 / 爸爸`，同步中育云笔记，再在家书点「同步」或「刷新」。同一层只保留一个同名目录。重建话题时要保留原来的「爸爸：」或「妈妈：」前缀。重建目录不会恢复已删除的笔记。
+**误删文件夹后怎么办？** 在平板原位置按原名重建私有文件夹，例如 `家书 / 爸爸`，同步中育云笔记，再在家书点「同步」或「刷新」。同一层只保留一个同名目录。同名的新笔记会作为另一段会话。重建目录不会恢复已删除的笔记。
 
-网页保留学校、账号、身份、未读状态和临时登录凭证。默认最多登录 24 小时，中育凭证提前失效时需重新登录。关闭网页后没有后台推送。首版可进入已有话题，创建话题、编辑笔记和查看 PDF 请使用 Android。发送超时先刷新，当前页面内保持同一条消息重试会沿用消息编号。手机和浏览器分别保存已读状态。
+网页保留学校、账号、身份、未读状态和临时登录凭证。默认最多登录 24 小时，中育凭证提前失效时需重新登录。关闭网页后没有后台推送。旧话题目录继续保留，编辑笔记和查看 PDF 请使用 Android。发送超时先刷新，当前页面内保持同一条消息重试会沿用消息编号。手机和浏览器分别保存已读状态。
 
 **在 iPhone 上减少重复登录**
 
@@ -26,18 +28,18 @@
 
 ## 一键部署到 Linux
 
-服务器需安装 Ubuntu 24.04 或 Debian 12、systemd、curl 和 iproute2，能访问 GitHub、系统软件源和 PyPI。用有 sudo 权限的账号登录服务器。可先[阅读脚本](../install.sh)，再按站点情况选择一条命令。命令固定到安装脚本的提交，下载家书 0.1.1 部署包并核对 SHA-256。
+服务器需安装 Ubuntu 24.04 或 Debian 12、systemd、curl 和 iproute2，能访问 GitHub、系统软件源和 PyPI。用有 sudo 权限的账号登录服务器。可先[阅读脚本](../install.sh)，再按站点情况选择一条命令。命令固定到安装脚本的提交，下载家书 0.1.2 部署包并核对 SHA-256。
 
 **已有 HTTPS 站点**，在服务器上运行下面的命令，再把家书域名的全部请求反向代理到 `127.0.0.1:8000`。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nickfox395/jiashu/9c43129752615fe8ac6112b1f2ffb45e20a4ca02/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/nickfox395/jiashu/83393ed13c32a810f6a9a95131363891c5cb8636/install.sh | sudo bash
 ```
 
 **需要自动配置 HTTPS**，先把域名解析到服务器，确认公网 TCP 80、443 可达且未占用。将下面的 `letters.example.com` 换成自己的域名，执行这一条即可。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nickfox395/jiashu/9c43129752615fe8ac6112b1f2ffb45e20a4ca02/install.sh | sudo bash -s -- --domain letters.example.com
+curl -fsSL https://raw.githubusercontent.com/nickfox395/jiashu/83393ed13c32a810f6a9a95131363891c5cb8636/install.sh | sudo bash -s -- --domain letters.example.com
 ```
 
 - 仅校验包时，将命令中竖线右侧替换为 `bash -s -- --check`。无需 sudo，不写入服务或系统配置。
@@ -46,7 +48,13 @@ curl -fsSL https://raw.githubusercontent.com/nickfox395/jiashu/9c43129752615fe8a
 
 ### 升级已有网页服务
 
-如果使用一键脚本安装了 0.1.0，包括应用过官方登录修复的版本，在原服务器上运行以下命令。
+已通过一键脚本安装或升级到 0.1.1 的用户，在原服务器上运行以下命令升级到 0.1.2。
+
+```bash
+curl -fsSL --retry 3 https://github.com/Loshop-Studio/jiashu/releases/download/v0.3.17/update-jiashu-pages.sh -o update-jiashu-pages.sh && sudo bash update-jiashu-pages.sh
+```
+
+如果仍在使用 0.1.0（包括应用过官方登录修复的版本），先用下面的命令升到 0.1.1，再执行上面的命令。
 
 ```bash
 curl -fL --retry 3 https://github.com/Loshop-Studio/jiashu/releases/download/v0.3.16/update-jiashu-folders.sh -o update-jiashu-folders.sh && sudo bash update-jiashu-folders.sh

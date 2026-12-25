@@ -8,12 +8,14 @@
 
 | 你要做什么 | 从这里开始 |
 | --- | --- |
-| Android 手机收发家书 | [下载 0.3.16 ARM64 APK](https://github.com/nickfox395/jiashu/releases/download/v0.3.16/jiashu-0.3.16-arm64-v8a-2020.apk) · [工作室下载](https://github.com/Loshop-Studio/jiashu/releases/download/v0.3.16/jiashu-0.3.16-arm64-v8a-2020.apk) · 版本码 2020，Android 7.0 及以上 |
+| Android 手机收发家书 | [下载 0.3.17 ARM64 APK](https://github.com/nickfox395/jiashu/releases/download/v0.3.17/jiashu-0.3.17-arm64-v8a-2021.apk) · [工作室下载](https://github.com/Loshop-Studio/jiashu/releases/download/v0.3.17/jiashu-0.3.17-arm64-v8a-2021.apk) · 版本码 2021，Android 7.0 及以上 |
 | iPhone 收发家书 | 用 Safari 打开家里部署的 HTTPS 网址 · [看网页操作图](#iphone-怎么用) |
-| 为 iPhone 搭建服务 | [一键安装](#服务器一键安装) · [下载部署包 0.1.1](https://github.com/nickfox395/jiashu/releases/download/v0.3.16/jiashu-mobile-0.1.1.zip) · [工作室下载](https://github.com/Loshop-Studio/jiashu/releases/download/v0.3.16/jiashu-mobile-0.1.1.zip) |
+| 为 iPhone 搭建服务 | [一键安装](#服务器一键安装) · [下载部署包 0.1.2](https://github.com/nickfox395/jiashu/releases/download/v0.3.17/jiashu-mobile-0.1.2.zip) · [工作室下载](https://github.com/Loshop-Studio/jiashu/releases/download/v0.3.17/jiashu-mobile-0.1.2.zip) |
 | 孩子在平板上回信 | [找到收件人和话题](#孩子怎么回信) |
 
 Android 可直接连接中育。只有使用 iPhone 网页版时才需要搭建网页服务。以下截图来自家书界面，账号、对话和笔记均为示例。
+
+建议家长统一使用 Android 0.3.17 或网页 0.1.2，在同一本笔记中收发消息。
 
 ## Android 发出第一封家书
 
@@ -21,32 +23,25 @@ Android 可直接连接中育。只有使用 iPhone 网页版时才需要搭建�
 
 1. 安装 APK，选「爸爸」或「妈妈」，填写学校代码、孩子的学生账号和密码。勾选「记住登录信息」后，下次会自动填入。学校仅支持 HTTP 时，先阅读明文传输提示。
 2. 点「打开家书」。首次同步会创建当前身份的文件夹。以爸爸登录，首页发出的消息就在 `家书 / 爸爸`。
-3. 在底部输入文字，点 **↑** 发送，每条最多 60 字。想把一件事放在一起聊，先点「开启话题」，例如「周末安排」。进入话题还可以「开分支」。话题卡片显示创建时间。
-4. 发图片时点 **＋**，选一张图，预览后点「发送」。聊天里只显示 **【图片】**，点开看大图。云笔记保留署名，如 `爸爸：【图片】`。连续发送的图片各自保存，原有文字草稿会保留。
-
-打开 App 或发完消息会自动滚到聊天底部。看到「服务器已保存」后，孩子还需要在平板上同步才能看到消息。这个状态不代表孩子已读。
+3. 点「新会话」，或者在首页输入第一条消息，点 **↑** 发送。首次发送会创建一本笔记，例如 `爸爸：周末安排`。一条文字最多 60 字。
+4. **继续聊时先点开原笔记。** 在正文下方输入文字或点图片图标，点「发送」后会追加到该笔记的末尾。首页的 **＋** 可以用图片开始新会话。
+5. 重新进入会话会显示最后一页。用底部箭头查阅历史页。「修改」用于更改当前页，「发送」用于添加下一页。
 
 ## 孩子怎么回信
 
-1. 打开「中育云笔记」，先同步，再进「家书」。
-2. 找到家长发信的文件夹。日常消息和话题的回复位置如下。
-3. **在同一文件夹新建一份笔记**，写好后保存并同步。家长在手机点「同步」或「刷新」即可查看。
+1. 在平板打开「中育云笔记」并同步。给爸爸回信就进 `家书 / 爸爸`，给妈妈回信就进 `家书 / 妈妈`。
+2. 打开要回复的笔记，在末尾**新建一页**，写完保存并同步。另开一本笔记会开始新会话。
+3. 家长在家书里打开同一本笔记查看和回复。例如第 1 页是爸爸的「周末安排」，第 2 页是孩子的手写回信，第 3 页是爸爸的回复。
 
-| 回哪封信 | 在哪里新建笔记 |
-| --- | --- |
-| 爸爸的日常消息 | `家书 / 爸爸` |
-| 爸爸开启的「周末安排」 | `家书 / 爸爸 / 爸爸：周末安排` |
-| 妈妈的日常消息 | `家书 / 妈妈` |
+扫描按页面标识识别新增页面。修改已有页不会额外生成一条回复。旧话题目录保留，可以进入其中的笔记继续聊。共用学生账号的人可以切换身份，身份目录仅用于分流消息。
 
-每个身份首次使用时才会创建自己的目录。孩子也可以在原笔记上续写，Android 同步后会显示「笔记有更新」。共用学生账号的人可以切换身份，目录只用于分流消息。
-
-**误删文件夹后怎么办？** 在平板原位置按原名重建私有文件夹，例如 `家书 / 爸爸`，同步中育云笔记，再在家书点「同步」或「刷新」。同一层只保留一个同名目录。重建话题时要保留原来的「爸爸：」或「妈妈：」前缀。重建目录不会恢复已删除的笔记。
+**误删文件夹后怎么办？** 在平板原位置按原名重建私有文件夹，例如 `家书 / 爸爸`，同步中育云笔记，再在家书点「同步」或「刷新」。同一层只保留一个同名目录。笔记回复始终关联原笔记，同名新笔记会开启另一段会话。重建目录不会恢复已删除的笔记。
 
 ## Android 阅读和修改笔记
 
 <img src="docs/images/android-note.png" width="680" alt="左图显示笔记标题、右上角的修改按钮和底部页码 1/2。右图在第一页画了勾，可以选择画笔、涂白或文字，点右上角保存。">
 
-1. 点带红色星号的消息，正文显示后星号消失。顶部是笔记标题，底部是**当前页 / 总页数**。点箭头翻页，双指可缩放。
+1. 点带红色星号的消息，正文显示后星号消失。顶部是笔记标题，多页时底部是**当前页 / 总页数**。点箭头翻页，双指可缩放。
 2. 翻到要改的那一页，点「修改」。可以写画、涂白或插入文字，也可以撤销。家长和孩子的笔记都能改。
 3. 点「保存」立即存到手机，可以返回、重新打开或继续编辑。后台同步完成后显示「已同步」。**笔记名称和其他页面保持不变。**
 
@@ -55,8 +50,8 @@ Android 可直接连接中育。只有使用 iPhone 网页版时才需要搭建�
 <img src="docs/images/iphone.png" width="680" alt="家书网页版登录页和对话页。顶部有刷新按钮，底部有图片和发送按钮，红星标出孩子的新回信。">
 
 1. 在 Safari 打开家里部署的家书网址。点「分享 → 添加到主屏幕」可创建家书图标。
-2. 选身份并登录，在首页或已有话题发文字和图片。点红星旁的回信看正文，左右滑动翻页，点页面放大。
-3. 点「刷新」收信。聊天页在前台时每 3 分钟自动刷新，关闭后没有后台推送。创建话题、编辑正文和查看 PDF 请用 Android。
+2. 选身份并登录，在首页发文字或图片开始新会话。点开已有笔记后用「回复」新增一页，左右滑动翻页，点页面放大。
+3. 点「刷新」收信。聊天页在前台时每 3 分钟自动刷新，关闭后没有后台推送。编辑正文和查看 PDF 请用 Android。
 
 网页版默认最多登录 24 小时。想减少重复登录，可在登录页开启「保持登录」，填写 1 至 90 天（预填 30 天）。开启后服务器在内存中暂存密码以便自动续登，仅在可信设备和服务器上使用。到期、主动退出或服务重启后需要重新登录。
 
@@ -67,23 +62,23 @@ Android 可直接连接中育。只有使用 iPhone 网页版时才需要搭建�
 **已有 HTTPS 站点**，在服务器上运行下面的命令，再把家书域名的全部请求反向代理到 `127.0.0.1:8000`。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nickfox395/jiashu/9c43129752615fe8ac6112b1f2ffb45e20a4ca02/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/nickfox395/jiashu/83393ed13c32a810f6a9a95131363891c5cb8636/install.sh | sudo bash
 ```
 
 **需要自动配置 HTTPS**，先把域名解析到服务器，确认公网 TCP 80、443 可达且未占用。将下面的 `letters.example.com` 换成自己的域名，执行这一条即可。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nickfox395/jiashu/9c43129752615fe8ac6112b1f2ffb45e20a4ca02/install.sh | sudo bash -s -- --domain letters.example.com
+curl -fsSL https://raw.githubusercontent.com/nickfox395/jiashu/83393ed13c32a810f6a9a95131363891c5cb8636/install.sh | sudo bash -s -- --domain letters.example.com
 ```
 
-命令使用[固定版本的安装脚本](https://github.com/nickfox395/jiashu/blob/9c43129752615fe8ac6112b1f2ffb45e20a4ca02/install.sh)，校验部署包的 SHA-256 后安装并启用开机启动。服务默认只监听本机。端口冲突、服务日志、Docker 部署及原生 iOS 打包见[完整部署教程](uniapp/README.md)。ZIP 内没有签名的 IPA。
+命令使用[固定版本的安装脚本](https://github.com/nickfox395/jiashu/blob/83393ed13c32a810f6a9a95131363891c5cb8636/install.sh)，校验部署包的 SHA-256 后安装并启用开机启动。服务默认只监听本机。端口冲突、服务日志、Docker 部署及原生 iOS 打包见[完整部署教程](uniapp/README.md)。ZIP 内没有签名的 IPA。
 
 ### 已有网页服务一键升级
 
-使用一键安装脚本部署的 0.1.0 可在原服务器上运行以下命令。升级后刷新网页并重新登录一次，按需开启「保持登录」。[备份与回滚说明](uniapp/README.md#升级已有网页服务)
+使用一键脚本安装或升级到网页 0.1.1 的用户，在原服务器上运行以下命令即可升级到 0.1.2。升级后刷新网页并重新登录一次，按需开启「保持登录」。[备份与回滚说明](uniapp/README.md#升级已有网页服务)
 
 ```bash
-curl -fL --retry 3 https://github.com/Loshop-Studio/jiashu/releases/download/v0.3.16/update-jiashu-folders.sh -o update-jiashu-folders.sh && sudo bash update-jiashu-folders.sh
+curl -fsSL --retry 3 https://github.com/Loshop-Studio/jiashu/releases/download/v0.3.17/update-jiashu-pages.sh -o update-jiashu-pages.sh && sudo bash update-jiashu-pages.sh
 ```
 
 ## Android 常见问题
@@ -102,7 +97,7 @@ curl -fL --retry 3 https://github.com/Loshop-Studio/jiashu/releases/download/v0.
 
 先检查平板是否已保存并同步，以及笔记是否放在当前身份的目录或话题里。手机点「同步」，查看「最后成功同步」时间。
 
-Android 聊天页打开时约每 30 秒检查一次。要在后台收信，在「家书设置」开启「后台接收与新消息提醒」，允许系统通知，并检查省电限制。后台约每 3 分钟检查一次。点未读横幅可找到话题，点「本话题已读」可批量标记。
+Android 聊天页打开时约每 30 秒检查一次。要在后台收信，在「家书设置」开启「后台接收与新消息提醒」，允许系统通知，并检查省电限制。后台约每 3 分钟检查一次。前台收到新页时会在屏幕顶部显示横幅，点横幅可打开未读列表。后台提醒由 Android 通知系统显示，请为「家书新消息」开启横幅或悬浮通知。勿扰模式和厂商省电策略可能限制弹出。
 
 </details>
 
