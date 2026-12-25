@@ -293,7 +293,7 @@ def render_text_note(
     draw.text((140, 1810), f"{stamp}（北京时间） · 署名：{who}", fill=TEXT_COLOR, font=footer_font)
     draw.text(
         (140, 1930),
-        "可在本笔记续写，或在同一话题新建笔记；保存并同步。",
+        "请在本笔记末尾新建一页回复，保存并同步。",
         fill=TEXT_COLOR,
         font=footer_font,
     )
@@ -338,7 +338,7 @@ def render_image_note(
     draw.text((140, 1860), f"{stamp}（北京时间） · 署名：{who}", fill=TEXT_COLOR, font=footer_font)
     draw.text(
         (140, 1960),
-        "可在本笔记续写，或在同一话题新建笔记；保存并同步。",
+        "请在本笔记末尾新建一页回复，保存并同步。",
         fill=TEXT_COLOR,
         font=footer_font,
     )

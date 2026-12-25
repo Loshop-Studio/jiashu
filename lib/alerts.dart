@@ -23,7 +23,7 @@ class Alerts {
         'letters',
         '家书新消息',
         description: '新消息声音、振动和横幅提醒',
-        importance: Importance.high,
+        importance: Importance.max,
         playSound: true,
         enableVibration: true,
       ),
@@ -49,13 +49,13 @@ class Alerts {
     await plugin.show(
       100,
       '家书有新消息',
-      '$count 条新消息或笔记更新，点击查看',
+      '收到 $count 条新消息，点击查看会话',
       const NotificationDetails(
         android: AndroidNotificationDetails(
           'letters',
           '家书新消息',
-          importance: Importance.high,
-          priority: Priority.high,
+          importance: Importance.max,
+          priority: Priority.max,
           icon: 'ic_bg_service_small',
           playSound: true,
           enableVibration: true,
@@ -83,8 +83,8 @@ class Alerts {
         android: AndroidNotificationDetails(
           'letters',
           '家书新消息',
-          importance: Importance.high,
-          priority: Priority.high,
+          importance: Importance.max,
+          priority: Priority.max,
           visibility: NotificationVisibility.private,
           icon: 'ic_bg_service_small',
           autoCancel: true,

@@ -337,6 +337,23 @@ void main() {
     final star = tester.widget<Text>(find.text('*').first);
     expect(star.style?.color, Colors.red);
     expect(find.text('2 条未读家书'), findsOneWidget);
+    final dynamic chatState = tester.state(find.byType(ChatPage));
+    chatState.announce(2);
+    await tester.pump();
+    final banner = find.text('家书 · 收到 2 条新消息');
+    expect(banner.hitTestable(), findsOneWidget);
+    expect(tester.getCenter(banner).dy, lessThan(100));
+    await tester.tap(banner);
+    await tester.pumpAndSettle();
+    expect(find.text('未读家书'), findsOneWidget);
+    expect(banner, findsNothing);
+    await tester.tapAt(const Offset(12, 10));
+    await tester.pumpAndSettle();
+    chatState.announce(1);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpAndSettle();
+    expect(find.text('家书 · 收到 1 条新消息'), findsNothing);
     final recorder = ui.PictureRecorder();
     ui.Canvas(recorder);
     final info = ImageInfo(image: recorder.endRecording().toImageSync(1, 1));
@@ -344,14 +361,22 @@ void main() {
       const NetworkImage('https://example.test/1'),
       () => OneFrameImageStreamCompleter(Future.value(info)),
     );
+    PaintingBinding.instance.imageCache.putIfAbsent(
+      const NetworkImage('https://example.test/2'),
+      () => OneFrameImageStreamCompleter(Future.value(info.clone())),
+    );
     await tester.tap(find.text(longTitle));
     await tester.pumpAndSettle();
     await tester.binding.setSurfaceSize(const ui.Size(320, 640));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     await tester.pumpAndSettle();
     expect(find.text(longTitle), findsOneWidget);
+    expect(find.text('2/2').hitTestable(), findsOneWidget);
+    expect(find.byTooltip('回复图片'), findsOneWidget);
+    await tester.tap(find.byTooltip('上一页'));
+    await tester.pumpAndSettle();
     expect(find.text('1/2').hitTestable(), findsOneWidget);
-    expect(tester.getCenter(find.text('1/2')).dy, greaterThan(560));
+    expect(tester.getCenter(find.text('1/2')).dy, greaterThan(520));
     await tester.tap(find.byTooltip('下一页'));
     await tester.pumpAndSettle();
     expect(find.text('2/2'), findsOneWidget);

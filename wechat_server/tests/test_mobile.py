@@ -244,3 +244,63 @@ def test_renewal_never_switches_students_or_replays_writes():
     assert client.get("/api/messages", headers=headers).status_code == 401
     assert client.get("/api/messages", headers=headers).status_code == 401
     assert cloud.login.await_count == 1
+
+
+def test_web_conversation_append_poll_and_retry():
+    cloud = Cloud()
+    client = TestClient(create_app(cloud))
+    headers, root = login(client, "dad")
+    note = dict(row("book", root, "爸爸：读书", "12"), fileUrl="http://ezy-test.oss-cn-hangzhou.aliyuncs.com/original")
+    cloud.rows.extend([note, dict(note, fileId="other", parentId="outside")])
+    base = "https://ezy-test.oss-cn-hangzhou.aliyuncs.com"
+    resources = [dict(fileId="book", userId="123", id="first", pageName="first", resourceType=2,
+                      pageIndex=0, ossImageUrl=base + "/1.png")]
+    original = resources[0].copy()
+
+    async def api(student, path, **kw):
+        if path.startswith("/CloudNotes/api/Resources/GetByFileId"):
+            return dict(userId="123", resourceList=resources[:])
+        if path.endswith("GenerateTokenV2Async"):
+            return {}
+        if path.endswith("Resources/AddOrUpdate"):
+            assert all(r["fileId"] == "book" and r["pageIndex"] > 0 for r in kw["body"])
+            resources.extend(dict(r, userId="123") for r in kw["body"])
+        elif path.endswith("Notes/AddOrUpdate"):
+            assert all(kw["body"][k] == note[k] for k in ("parentId", "fileId", "fileName", "fileUrl"))
+            note["version"] += 1
+        else:
+            pytest.fail(path)
+
+    cloud._call_api = api
+    cloud._upload_oss_blobs = AsyncMock(return_value=base + "/")
+    data = dict(text="收到", nonce=uuid.uuid4().hex, note="book")
+    assert client.post("/api/text", headers=headers, json=dict(data, note="other")).status_code == 409
+    for _ in range(2):
+        reply = client.post("/api/text", headers=headers, json=data)
+        assert reply.status_code == 200 and reply.json()["id"] == "book", reply.text
+    assert cloud._upload_oss_blobs.await_count == 1
+    assert len(resources) == 10 and resources[0] == original
+    pages = client.get("/api/pages/book?detail=true", headers=headers).json()
+    assert [p["index"] for p in pages] == [0, 1]
+    assert pages[-1]["author"] == "dad"
+    assert client.get("/api/messages?scan=0", headers=headers).json()[0]["lastIncoming"] == ""
+    resources.append(dict(original, id="child", pageIndex=2, pageName="child"))
+    summary = client.get("/api/messages?scan=0", headers=headers).json()[0]
+    assert summary["pageCount"] == 3 and summary["lastIncoming"]
+    picture = io.BytesIO()
+    Image.new("RGB", (20, 20), "blue").save(picture, "PNG")
+    res = client.post("/api/image", headers=headers, data=dict(note="book", nonce=uuid.uuid4().hex),
+                      files={"photo": ("image.png", picture.getvalue(), "image/png")})
+    assert res.status_code == 200
+    assert len(resources) == 20 and resources[-1]["pageIndex"] == 3
+    assert client.get("/api/messages?scan=0", headers=headers).json()[0]["lastIncoming"] == summary["lastIncoming"]
+    assert resources[0] == original
+
+    async def concurrent(*args):
+        resources.append(dict(original, id="concurrent", pageIndex=4, pageName="concurrent"))
+        return base + "/"
+
+    cloud._upload_oss_blobs = concurrent
+    changed = client.post("/api/text", headers=headers, json=dict(data, nonce=uuid.uuid4().hex))
+    assert changed.status_code == 409
+    assert len(resources) == 21 and resources[-1]["pageName"] == "concurrent"

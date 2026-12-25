@@ -195,6 +195,7 @@ class Message {
       kind == 'note' && !deleted && status == 'synced' && images.isNotEmpty;
   bool get isTopic => kind == 'topic';
   bool get isPdf => kind == 'pdf';
+  bool get isReply => kind == 'reply';
   bool get isUpdate => kind == 'update';
   Message withStatus(String value) => Message(
     id: id,
@@ -572,6 +573,9 @@ class Store {
             .where(
               (child) =>
                   child.id == id ||
+                  (child.isReply &&
+                      child.topicId == m.remoteId &&
+                      m.kind == 'note') ||
                   topics.contains(child.topicId) ||
                   (!m.isUpdate &&
                       m.remoteId.isNotEmpty &&
@@ -586,8 +590,8 @@ class Store {
           all
               .where(
                 (child) =>
-                    child.isUpdate &&
-                    sources.contains(child.remoteId) &&
+                    ((child.isUpdate && sources.contains(child.remoteId)) ||
+                        (child.isReply && sources.contains(child.topicId))) &&
                     !selected.any((picked) => picked.id == child.id),
               )
               .toList(),
@@ -641,6 +645,8 @@ class Store {
     Message m, {
     required bool baseline,
     required String readerRole,
+    List<String>? pageNames,
+    void Function(int count)? onPages,
   }) async => db.transaction((tx) async {
     if (isHidden(m, await hiddenMessages(tx))) return false;
     final rows = await tx.query(
@@ -654,7 +660,40 @@ class Store {
         old.contentVersion.isNotEmpty &&
         m.contentVersion.isNotEmpty &&
         old.contentVersion != m.contentVersion;
+    var added = 0;
+    if (pageNames != null && pageNames.isNotEmpty && m.kind == 'note') {
+      final key = 'pages:${m.remoteId}';
+      final saved = await tx.query(
+        'settings',
+        where: 'account=? AND k=?',
+        whereArgs: [account, key],
+      );
+      final prior = saved.isEmpty
+          ? null
+          : (jsonDecode(saved.single['v'] as String) as List)
+                .cast<String>()
+                .toSet();
+      if (!baseline && !m.deleted) {
+        final known = prior ?? pageNames.take(old?.images.length ?? 0).toSet();
+        for (final name in pageNames.toSet().difference(known)) {
+          if (name.split('/').last.startsWith('js-$readerRole-')) continue;
+          if (prior == null &&
+              name == pageNames.first &&
+              (m.role == readerRole || old != null)) {
+            continue;
+          }
+          added++;
+        }
+      }
+      await tx.insert('settings', {
+        'account': account,
+        'k': key,
+        'v': jsonEncode(pageNames),
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+      if (added > 0) onPages?.call(added);
+    }
     final revision =
+        pageNames == null &&
         !baseline &&
         !m.deleted &&
         m.kind == 'note' &&
@@ -668,10 +707,11 @@ class Store {
         !m.deleted &&
         (old == null || (changed && (m.isTopic || m.isPdf)));
     final row = m.row(account);
-    row['unread'] = m.role != readerRole && (notify || old?.unread == true)
+    row['unread'] = added > 0 || notify || old?.unread == true ? 1 : 0;
+    row['edited'] =
+        (changed && old.images.length == m.images.length) || old?.edited == true
         ? 1
         : 0;
-    row['edited'] = changed || old?.edited == true ? 1 : 0;
     if (old != null) row['time'] = old.time;
     if (m.source == '图片' && m.status == 'synced' && old?.status != 'synced') {
       await tx.delete(
@@ -702,8 +742,25 @@ class Store {
         ).row(account),
       );
     }
-    return notify || revision;
+    return added > 0 || notify || revision;
   });
+  Future<List<Message>> replies(String note) async => (await db.query(
+    'messages',
+    where: "account=? AND kind='reply' AND topicId=? AND status!='cancelled'",
+    whereArgs: [account, note],
+    orderBy: 'time,rowid',
+  )).map(Message.fromRow).toList();
+
+  Future<void> finishReply(String id) => db.transaction((tx) async {
+    for (final table in ['messages', 'outgoing_images']) {
+      await tx.delete(
+        table,
+        where: 'account=? AND id=?',
+        whereArgs: [account, id],
+      );
+    }
+  });
+
   Future<void> markMessageRead(String id) async {
     await db.update(
       'messages',

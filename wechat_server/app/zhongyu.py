@@ -577,7 +577,7 @@ class ZhongyuClient:
             root = await self.ensure_root_folder(session, family)
         return await self._ensure_folder(session, root, name, f"jiashu:role:{root}:{name}", family=family)
 
-    async def note_pages(self, session, key):
+    async def note_resources(self, session, key):
         query = NotesCodec().encode(f"fileId={key}")
         data = await self._call_api(session, "/CloudNotes/api/Resources/GetByFileId?" + query, notes=True)
         if str(data.get("userId")) != session.user_id or not isinstance(data.get("resourceList"), list):
@@ -588,13 +588,27 @@ class ZhongyuClient:
                 continue
             if r.get("fileId") != key or str(r.get("userId")) != session.user_id:
                 raise ZhongyuError("笔记页面身份不匹配")
+            pages.append(r)
+        return pages
+
+    async def page_details(self, session, key):
+        pages = []
+        for r in await self.note_resources(session, key):
             if str(r.get("resourceType")) != "2":
                 continue
             url = urlparse(str(r.get("ossImageUrl", "")))
             if url.scheme not in ("http","https") or not OSS_HOST_RE.fullmatch(url.netloc):
                 raise ZhongyuError("笔记图片地址异常")
-            pages.append((int(r.get("pageIndex", 0)), url._replace(scheme="https").geturl()))
-        return [url for _, url in sorted(pages)]
+            name = str(r.get("pageName") or r.get("id") or url.path)
+            author = re.fullmatch(r"js-(dad|mom)-[a-f0-9]{32}", name.split("/")[-1])
+            pages.append(dict(index=int(r.get("pageIndex", 0)),
+                              id=hashlib.sha256(name.encode()).hexdigest(),
+                              author=author[1] if author else "",
+                              url=url._replace(scheme="https").geturl()))
+        return sorted(pages, key=lambda p: p["index"])
+
+    async def note_pages(self, session, key):
+        return [p["url"] for p in await self.page_details(session, key)]
 
     async def _upload_oss_blobs(
         self,
@@ -653,24 +667,9 @@ class ZhongyuClient:
         parsed = urlparse(https_root)
         return f"http://{parsed.hostname}/"
 
-    async def create_native_note(
-        self,
-        session: ZhongyuSession,
-        *,
-        parent_id: str,
-        title: str,
-        page_png: bytes,
-        validate_destination=None,
-        file_id: str | None = None,
-        now: datetime | None = None,
-    ) -> str:
-        instant = now or datetime.now(timezone.utc)
-        note_id = file_id or uuid.uuid4().hex
-        if not re.fullmatch(r"[a-f0-9]{32}", note_id):
-            raise ValueError("file_id must be 32 lowercase hex characters")
-
+    async def _register_page(self, session, note_id, page_png, instant, page_hash, page_index,
+                             validate_destination):
         day = china_day(instant)
-        page_hash = str(int(instant.timestamp() * 1000))
         prefix = f"note_v2/res/{session.user_id}/{day}/{note_id}/"
         page_base = (
             f"/storage/emulated/0/Android/data/com.friday.cloudsnote/"
@@ -724,7 +723,7 @@ class ZhongyuClient:
                     "id": res_id,
                     "fileId": note_id,
                     "pageName": page_base,
-                    "pageIndex": 0,
+                    "pageIndex": page_index,
                     "md5": hashlib.md5(content).hexdigest().upper(),
                     "resourceType": res_type,
                     "ossImageUrl": urljoin(http_root, f"{prefix}{page_hash}/{rel_path}"),
@@ -745,8 +744,71 @@ class ZhongyuClient:
             instant=instant,
         )
 
+        return urljoin(http_root, prefix)
+
+    async def append_native_page(self, session, *, note, page_png, marker, validate_destination):
+        key = note["fileId"]
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", key) or not re.fullmatch(r"js-(dad|mom)-[a-f0-9]{32}", marker):
+            raise ZhongyuError("会话或页面编号无效")
+        def manifest(rows):
+            return sorted(tuple(str(r.get(k)) for k in
+                                ("id", "pageName", "pageIndex", "resourceType", "md5", "ossImageUrl"))
+                          for r in rows)
+
+        def validate(rows):
+            slots, names = {}, {}
+            for row in rows:
+                idx = str(row.get("pageIndex", ""))
+                name = row.get("pageName")
+                if (not isinstance(name, str) or not name or not idx.isdecimal()
+                        or slots.setdefault(int(idx), name) != name or names.setdefault(name, int(idx)) != int(idx)):
+                    raise ZhongyuDirectoryError("笔记页码冲突，已暂停追加")
+            if not slots or not any(str(r.get("resourceType")) == "2" for r in rows):
+                raise ZhongyuDirectoryError("笔记页面尚未同步")
+            return max(slots) + 1
+
+        before = await self.note_resources(session, key)
+        index = validate(before)
+        page = f"/storage/emulated/0/Android/data/com.friday.cloudsnote/userNote/{session.user_id}/note/{key}/{marker}"
+        existing = [r for r in before if r.get("pageName") == page]
+        if not existing:
+            async def guard():
+                await validate_destination()
+                if manifest(await self.note_resources(session, key)) != manifest(before):
+                    raise ZhongyuDirectoryError("笔记已变化，请刷新后重试")
+            await self._register_page(session, key, page_png, datetime.now(timezone.utc), marker, index, guard)
+        rows = await self.note_resources(session, key)
+        validate(rows)
+        mine = [r for r in rows if r.get("pageName") == page]
+        if len(mine) != 9 or sum(str(r.get("resourceType")) == "2" for r in mine) != 1:
+            raise ZhongyuDirectoryError("新页尚未完整同步，请刷新核对")
+        await validate_destination()
+        await self._call_api(session, "/CloudNotes/api/Notes/AddOrUpdate", notes=True,
+                             body={**{k: note[k] for k in ("fileId", "parentId", "fileName", "fileUrl")}, "type": "12"})
+        updated = await validate_destination(published=True)
+        if int(updated.get("version") or 0) <= int(note.get("version") or 0):
+            raise ZhongyuDirectoryError("新页发布尚未确认，请刷新核对")
+
+    async def create_native_note(
+        self,
+        session: ZhongyuSession,
+        *,
+        parent_id: str,
+        title: str,
+        page_png: bytes,
+        validate_destination=None,
+        file_id: str | None = None,
+        now: datetime | None = None,
+    ) -> str:
+        instant = now or datetime.now(timezone.utc)
+        note_id = file_id or uuid.uuid4().hex
+        if not re.fullmatch(r"[a-f0-9]{32}", note_id):
+            raise ValueError("file_id must be 32 lowercase hex characters")
+
+        page_hash = str(int(instant.timestamp() * 1000))
+        file_url = await self._register_page(session, note_id, page_png, instant, page_hash, 0,
+                                             validate_destination)
         # 4. Register note index (version=0)
-        file_url = urljoin(http_root, prefix)
         note_body = {
             "fileId": note_id,
             "fileName": title,

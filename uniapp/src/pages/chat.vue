@@ -37,8 +37,9 @@
       <view class="bar">
         <button class="link" @click="back">‹ 返回</button>
         <view class="name">{{note.title}}</view>
+        <button class="link" :disabled="busy||loading" @click="refreshNote()">刷新</button>
       </view>
-      <swiper class="grow" :current="page" @change="page=$event.detail.current">
+      <swiper class="grow" :current="page" @change="turnPage($event.detail.current)">
         <swiper-item v-for="(src,i) in pages" :key="i">
           <image class="sheet" mode="aspectFit" :src="src"
             @load="loaded(i,src)" @error="warn('图片加载失败，请重新打开')" @click="zoom(i)"/>
@@ -55,28 +56,31 @@
         <button class="link" :disabled="busy||loading" @click="refresh(false)">刷新</button>
         <button class="link muted" :disabled="busy" @click="logout">退出</button>
       </view>
-      <view class="hint">孩子在「家书 / {{auth.role}}」{{topic?'下的本话题':''}}里回复</view>
+      <view class="hint">家书 / {{auth.role}} · 点开笔记回复，每条消息新增一页</view>
       <scroll-view class="grow" scroll-y :scroll-into-view="anchor">
         <view v-if="!children.length" class="empty">{{loading?'正在读取…':'还没有消息'}}</view>
         <view v-for="m in children" :key="m.id" class="row" :class="{mine:own(m)&&!m.folder}">
-          <view class="meta">{{m.folder?'话题':sender(m)}} · {{stamp(m.time)}}</view>
+          <view class="meta">{{m.folder?'历史目录':sender(m)}} · {{stamp(m.time)}}{{m.pageCount?' · '+m.pageCount+' 页':''}}</view>
           <view class="bubble" :class="{folder:m.folder}" @click="open(m)">
             <text v-if="unread(m)" class="star">★ </text>{{body(m)}}<text v-if="m.folder">　›</text>
           </view>
         </view>
         <view id="end" style="height:18px"/>
       </scroll-view>
+    </template>
+    <template v-if="auth">
       <view v-if="photo" class="preview">
         <image :src="photo" mode="aspectFit" style="height:130px;width:65%"/>
         <button class="link" :disabled="busy" @click="photo=''">取消</button>
       </view>
       <view class="composer">
         <button class="link" :disabled="busy" @click="choose">图片</button>
-        <input v-if="!photo" v-model="draft" :disabled="busy" :maxlength="60" placeholder="写给孩子…" @confirm="send"/>
+        <input v-if="!photo" v-model="draft" :disabled="busy" :maxlength="60" :placeholder="note?'回复到本笔记的新一页…':'写第一条消息，新建会话…'" @confirm="send"/>
         <text v-else class="name">【图片】</text>
-        <button class="primary send" :disabled="busy||(!draft.trim()&&!photo)" @click="send">{{busy?'请稍候':'发送'}}</button>
+        <button class="primary send" :disabled="busy||(!draft.trim()&&!photo)" @click="send">{{busy?'请稍候':note?'回复':'新会话'}}</button>
       </view>
     </template>
+    <view v-if="notice && auth" class="notice" @click="notice=''">{{notice}}</view>
     <view v-if="error" class="error" @click="error=''">{{error}}　×</view>
   </view>
 </template>
@@ -106,18 +110,32 @@ const sender=m=>m.title.match(/^(爸爸|妈妈)[：:]/)?.[1] || '孩子'
 const own=m=>sender(m)===auth.value.role
 const body=m=>m.title.replace(/^(爸爸|妈妈)[：:]/,'')
 const stamp=t=>t.replace('T',' ').slice(0,16)||'时间未知'
+const pageKey=m=>'page:'+m.id
+let scanOffset=0
 const unreadIds=computed(()=>{
   const parents=new Map(all.value.map(m=>[m.id,m.topic]))
   const ids=new Set()
-  for(const m of all.value) if(!own(m)&&seen.value[m.id]!==m.version){
+  for(const m of all.value) if(m.lastIncoming!==undefined
+      ? !!m.lastIncoming && seen.value[pageKey(m)]!==m.lastIncoming
+      : !own(m)&&seen.value[m.id]!==m.version){
     for(let id=m.id; id&&!ids.has(id); id=parents.get(id)) ids.add(id)
   }
   return ids
 })
 const unread=m=>unreadIds.value.has(m.id)
-function mark(m){ seen.value[m.id]=m.version; save(readKey(),seen.value) }
+function mark(m){
+  seen.value[m.id]=m.version
+  if(m.lastIncoming!==undefined)seen.value[pageKey(m)]=m.lastIncoming
+  save(readKey(),seen.value)
+}
 function warn(msg){error.value=msg}
-let retry, timer, seq=0
+let retry, timer, seq=0, hideNotice
+const notice=ref('')
+function banner(text){
+  notice.value=text
+  clearTimeout(hideNotice)
+  hideNotice=setTimeout(()=>notice.value='',4500)
+}
 function clear(){
   seq++; loading.value=false
   uni.removeStorageSync(prefix+'auth')
@@ -194,8 +212,19 @@ async function refresh(scroll){
   const n=++seq
   loading.value=true
   try{
-    const rows=await request('messages')
+    const rows=await request('messages?scan='+scanOffset)
     if(n!==seq)return
+    const total=rows.filter(m=>!m.folder).length
+    scanOffset=total>12?(scanOffset+12)%total:0
+    const prev=new Map(all.value.map(m=>[m.id,m]))
+    for(const m of rows){
+      const old=prev.get(m.id)
+      if(old && old.version===m.version && m.pageCount===undefined){
+        m.lastIncoming=old.lastIncoming
+        m.pageCount=old.pageCount
+      }
+      if(m.lastIncoming && old && old.lastIncoming!==undefined && old.lastIncoming!==m.lastIncoming) banner('收到新页 · '+m.title)
+    }
     const next = resolveTopic(rows)
     error.value=''
     if (next !== topic.value) {
@@ -217,22 +246,26 @@ function choose(){uni.chooseImage({count:1,sourceType:['album'],sizeType:['compr
 function send(){run(async()=>{
   const file=photo.value,text=draft.value.trim()
   if(!file&&!text)return
-  if (topic.value) {
+  const target=note.value?.id || ''
+  if (!target && topic.value) {
     const rows = await request('messages')
     const next = resolveTopic(rows)
     if (!next) throw Error('找不到唯一的原话题，请核对目录后刷新')
     topic.value = next
     all.value = rows
   }
-  const key=JSON.stringify([topic.value,file||text,!!file])
+  const key=JSON.stringify([topic.value,target,file||text,!!file])
   if(retry?.key!==key)retry={key,nonce:Date.now()+'-'+Math.random().toString(36).slice(2).padEnd(10,'0')}
-  const data={topic:topic.value,nonce:retry.nonce}
+  const data={topic:topic.value,note:target,nonce:retry.nonce}
   if(!file)data.text=text
-  await request(file?'image':'text','POST',data,file)
+  const sent=await request(file?'image':'text','POST',data,file)
   retry=null
   if(file)photo.value=''
   else draft.value=''
+  if(target) {await loadPages(note.value,true);return}
   await refresh(true)
+  const created=all.value.find(m=>m.id===sent.id)
+  if(created) await loadPages(created,true)
 })}
 function navigate(id){
   if(photo.value||draft.value){warn('请先发送或清除当前草稿');return false}
@@ -240,16 +273,36 @@ function navigate(id){
 }
 function open(m){run(async()=>{
   if(m.folder){if(navigate(m.id))mark(m);return}
-  const urls=await request('pages/'+encodeURIComponent(m.id))
-  if(!urls.length) throw Error('正文尚未同步，请稍后重试')
-  pages.value=urls;page.value=0;note.value=m
+  if(photo.value||draft.value)throw Error('请先发送或清除当前草稿')
+  await loadPages(m,true)
 })}
-function loaded(i,src){if(note.value&&pages.value[i]===src)mark(note.value)}
+async function loadPages(m, jump=false){
+  const details=await request('pages/'+encodeURIComponent(m.id)+'?detail=true')
+  if(!details.length) throw Error('正文尚未同步，请稍后重试')
+  const incoming=details.filter((p,i)=>p.author!==form.value.role&&(i>0||!own(m)))
+  const last=incoming[incoming.length-1]?.id || ''
+  if(!jump && last && m.lastIncoming!==last) banner('收到新页 · '+m.title)
+  const follow=jump||page.value>=pages.value.length-1
+  m.lastIncoming=last
+  m.pageCount=details.length
+  pages.value=details.map(p=>p.url)
+  page.value=follow?details.length-1:Math.min(page.value,details.length-1)
+  note.value=m
+}
+function refreshNote(){run(async()=>{if(note.value)await loadPages(note.value)})}
+function loaded(i,src){if(note.value&&pages.value[i]===src&&i===pages.value.length-1&&page.value===i)mark(note.value)}
+function turnPage(i){
+  page.value=i
+  if(note.value && i===pages.value.length-1)mark(note.value)
+}
 function zoom(i){uni.previewImage({urls:pages.value,current:pages.value[i]})}
 function back(){
   if(busy.value)return true
   error.value=''
-  if(note.value){note.value=null;bottom();return true}
+  if(note.value){
+    if(photo.value||draft.value){warn('请先发送或清除当前草稿');return true}
+    note.value=null;pages.value=[];bottom();return true
+  }
   if(topic.value){navigate(current.value?.topic||'');return true}
   return false
 }
@@ -258,8 +311,8 @@ function stop(){clearInterval(timer)}
 onHide(stop);onUnload(stop)
 onShow(()=>{
   stop()
-  if(auth.value&&!busy.value&&!note.value)refresh(true)
-  timer=setInterval(()=>{if(auth.value&&!busy.value&&!loading.value&&!note.value)refresh(false)},180000)
+  if(auth.value&&!busy.value)note.value?refreshNote():refresh(true)
+  timer=setInterval(()=>{if(auth.value&&!busy.value&&!loading.value)note.value?refreshNote():refresh(false)},180000)
 })
 </script>
 <style scoped>
@@ -285,6 +338,7 @@ onShow(()=>{
 .name { flex:1;min-width:0;font-size:18px;font-weight:650;max-height:22vh;overflow:auto;overflow-wrap:anywhere }
 .small { margin-top:4px;font-weight:400 }
 .link { margin:0;background:transparent;color:#206256;font-size:15px;padding:0 6px }
+.notice {position:fixed;left:5%;right:5%;top:calc(env(safe-area-inset-top) + 8px);z-index:12;background:#206256;color:white;padding:14px;border-radius:14px;overflow-wrap:anywhere}
 .hint { padding:10px 14px;background:#e4ede6;color:#396356;font-size:13px;text-align:center }
 .row { display:flex; flex-direction:column;align-items:flex-start;margin:18px 16px 0 }
 .mine { align-items:flex-end }

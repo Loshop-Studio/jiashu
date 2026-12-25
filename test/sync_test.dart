@@ -51,6 +51,90 @@ void main() {
     await db.close();
   });
   test(
+    'A conversation appends text and photo pages and survives lost responses',
+    () async {
+      final cloud = NativeFixture();
+      final engine = SyncEngine(session, store, apiFactory: cloud.api);
+      final id = await engine.enqueue('周末读书');
+      await engine.run();
+      final note = (await store.get(id))!;
+      final first = NotePageEdit.manifest(cloud.resources);
+      final original = Map.of(cloud.notes.firstWhere((n) => n['fileId'] == id));
+      final a = await engine.reply(note, '第二页');
+      cloud.loseResourceResponse = true;
+      await engine.run();
+      expect((await store.get(a))!.status, 'uncertain');
+      expect((await engine.run()).incoming, 0);
+      expect(await store.get(a), isNull);
+      expect((await store.get(id))!.images, hasLength(2));
+      final image = File('test/fixtures/native-page.png').readAsBytesSync();
+      await engine.reply(note, '', photo: image);
+      cloud.losePublicationResponse = true;
+      await engine.run();
+      expect((await engine.run()).incoming, 0);
+      expect((await store.get(id))!.images, hasLength(3));
+      expect(await store.replies(id), isEmpty);
+      expect(await db.query('outgoing_images'), isEmpty);
+      expect(cloud.resources, hasLength(27));
+      expect(cloud.resources.map((r) => r['pageIndex']).toSet(), {0, 1, 2});
+      expect(NotePageEdit.manifest(cloud.resources.take(9).toList()), first);
+      expect(cloud.notes, hasLength(3));
+      final updated = cloud.notes.singleWhere((n) => n['fileId'] == id);
+      for (final key in ['fileId', 'fileName', 'parentId', 'fileUrl']) {
+        expect(updated[key], original[key]);
+      }
+    },
+  );
+
+  test(
+    'New tablet pages alert once on a parent note, edits and own replies stay silent',
+    () async {
+      final cloud = NativeFixture();
+      final engine = SyncEngine(session, store, apiFactory: cloud.api);
+      final id = await engine.enqueue('同一本笔记');
+      await engine.run();
+      final first = cloud.resources.singleWhere((r) => r['resourceType'] == 2);
+      for (final i in [1, 2]) {
+        cloud.resources.add({
+          ...first,
+          'pageName': 'child-$i',
+          'pageIndex': i,
+          'id': 'preview-$i',
+        });
+      }
+      expect((await engine.run()).incoming, 2);
+      expect((await store.get(id))!.unread, true);
+      expect((await engine.run()).incoming, 0);
+      expect((await store.get(id))!.unread, true);
+      await store.markMessageRead(id);
+      cloud.resources.last['md5'] = 'different';
+      expect((await engine.run()).incoming, 0);
+      expect((await store.get(id))!.unread, false);
+      expect(await store.messages(), hasLength(1));
+      final note = (await store.get(id))!;
+      await engine.reply(note, '收到');
+      expect((await engine.run()).incoming, 0);
+      expect((await store.get(id))!.images, hasLength(4));
+      expect((await store.get(id))!.unread, false);
+    },
+  );
+
+  test(
+    'A queued reply cannot jump to another note with an identical title',
+    () async {
+      final cloud = NativeFixture();
+      final engine = SyncEngine(session, store, apiFactory: cloud.api);
+      final id = await engine.enqueue('同名');
+      await engine.run();
+      final reply = await engine.reply((await store.get(id))!, '不转发');
+      cloud.notes.singleWhere((n) => n['fileId'] == id)['fileId'] =
+          SyncEngine.newId();
+      await engine.run();
+      expect((await store.get(reply))!.status, 'conflict');
+      expect(cloud.resources, hasLength(9));
+    },
+  );
+  test(
     'Same-title photos stay separate and routine checks resume after sending',
     () async {
       final fixture = NativeFixture();

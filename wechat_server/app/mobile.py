@@ -42,6 +42,7 @@ class Login(BaseModel):
 class Letter(BaseModel):
     text: str = Field(min_length=1, max_length=60)
     topic: str = Field("", max_length=128)
+    note: str = Field("", max_length=128)
     nonce: str = Field(pattern=r"^[a-zA-Z0-9-]{16,64}$")
 
 
@@ -229,23 +230,45 @@ def create_app(zy=None):
         return {"ok": True}
 
     @app.get("/api/messages")
-    async def messages(chat=Depends(identity)):
+    async def messages(chat=Depends(identity), scan: int = -1):
         folder, nodes = tree(await authorized(chat, zy.get_all_notes), chat)
-        return sorted([{
+        items = sorted([{
             "id": key, "topic": "" if n["parentId"] == folder else n["parentId"],
             "title": n.get("fileName") or "无标题", "folder": str(n["type"]) == "0",
             "time": str(n.get("createTime") or ""),
             "version": str(n.get("version", "")) + ":" + str(n.get("updateTime", "")),
         } for key, n in nodes.items()], key=lambda m: (m["time"], m["id"]))
 
+        if scan >= 0:
+            notes = [m for m in reversed(items) if not m["folder"]]
+            # Bound unchanged-note polling. Every cycle continues where the last ended.
+            async def inspect_pages(m):
+                try:
+                    detail = await authorized(chat, zy.page_details, m["id"])
+                except ZhongyuAuthError:
+                    raise
+                except (ZhongyuError, httpx.HTTPError, ValueError):
+                    return
+                m["pageCount"] = len(detail)
+                incoming = [p["id"] for pos, p in enumerate(detail)
+                            if p["author"] != chat.role and
+                            (pos > 0 or not m["title"].startswith(display_signature(chat.role) + "："))]
+                m["lastIncoming"] = incoming[-1] if incoming else ""
+            for start in range(0, min(len(notes), 12), 4):
+                await asyncio.gather(*(inspect_pages(notes[(scan + i) % len(notes)])
+                                       for i in range(start, min(start + 4, len(notes), 12))))
+        return items
+
     @app.get("/api/pages/{key}")
-    async def pages(key: str, chat=Depends(identity)):
+    async def pages(key: str, detail: bool = False, chat=Depends(identity)):
         _, nodes = tree(await authorized(chat, zy.get_all_notes), chat)
         if key not in nodes or str(nodes[key]["type"]) != "12":
             raise HTTPException(404, "笔记已移走或不可用")
+        if detail:
+            return await authorized(chat, zy.page_details, key)
         return await authorized(chat, zy.note_pages, key)
 
-    async def send(chat, topic, nonce, text, raw=None):
+    async def send(chat, topic, nonce, text, raw=None, note=""):
         if not re.fullmatch(r"[a-zA-Z0-9-]{16,64}", nonce):
             raise HTTPException(400, "消息编号无效")
         async with writes:
@@ -258,6 +281,36 @@ def create_app(zy=None):
             key = uuid.uuid5(uuid.NAMESPACE_URL,
                 f"jiashu:mobile:{folder}:{parent}:{nonce}:{raw is not None}:{digest}").hex
             title = format_jiashu_title(chat.role, text)
+
+            async def render():
+                if raw is not None:
+                    return await asyncio.to_thread(photo_page, raw, chat.role)
+                return await asyncio.to_thread(render_text_note, text, role=chat.role,
+                                               font_path=os.getenv("FONT_PATH", ""))
+
+            if note:
+                original = dict(nodes.get(note, {}))
+                if (not original or str(original.get("type")) != "12" or original.get("parentId") != parent
+                        or original.get("shared") not in (False, 0) or not original.get("fileUrl")
+                        or not str(original.get("version")).isdecimal()):
+                    raise HTTPException(409, "会话已变化，请刷新后核对")
+
+                async def validate_note(published=False):
+                    current_folder, scope = tree(await authorized(chat, zy.get_all_notes), chat)
+                    current = scope.get(note, {})
+                    fields = ["fileName", "fileUrl", "parentId", "type"]
+                    if not published:
+                        fields.append("version")
+                    if (current_folder != folder or current.get("shared") not in (False, 0)
+                            or any(current.get(k) != original.get(k) for k in fields)):
+                        raise HTTPException(409, "笔记已变化，请刷新后核对")
+                    return current
+
+                marker = f"js-{chat.role}-{key}"
+                await authorized(chat, zy.append_native_page, write=True, note=original,
+                                 marker=marker, page_png=await render(), validate_destination=validate_note)
+                return {"id": note, "page": marker}
+
             if any(n.get("fileId") == key for n in rows):
                 n = nodes.get(key, {})
                 if n.get("parentId") != parent or n.get("fileName") != title or str(n.get("type")) != "12":
@@ -265,11 +318,8 @@ def create_app(zy=None):
                 if int(n.get("version") or 0) < 1:
                     await authorized(chat, zy._publish_native_note, n, write=True)
             else:
-                if raw is not None:
-                    png = await asyncio.to_thread(photo_page, raw, chat.role)
-                else:
-                    png = await asyncio.to_thread(render_text_note, text, role=chat.role,
-                                                   font_path=os.getenv("FONT_PATH", ""))
+                png = await render()
+
                 async def validate_destination():
                     current = await authorized(chat, zy.get_all_notes, include_recycled=True)
                     current_folder, scope = tree(current, chat)
@@ -288,15 +338,15 @@ def create_app(zy=None):
         value = body.text.strip()
         if not value or re.search(r"[\x00-\x1f]", value):
             raise HTTPException(400, "请输入一行文字")
-        return await send(chat, body.topic, body.nonce, value)
+        return await send(chat, body.topic, body.nonce, value, note=body.note)
 
     @app.post("/api/image")
-    async def image(photo: UploadFile = File(), nonce: str = Form(), topic: str = Form(""),
+    async def image(photo: UploadFile = File(), nonce: str = Form(), topic: str = Form(""), note: str = Form(""),
                     chat=Depends(identity)):
         raw = await photo.read(LIMIT + 1)
         if len(raw) > LIMIT:
             raise HTTPException(413, "图片超过 10 MB")
-        return await send(chat, topic, nonce, "【图片】", raw)
+        return await send(chat, topic, nonce, "【图片】", raw, note=note)
 
     web = ROOT / "uniapp/dist/build/h5"
     if web.is_dir():

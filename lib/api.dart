@@ -10,6 +10,22 @@ import 'native_note.dart';
 class SchoolApi {
   Session session;
   final http.Client client;
+  // Filled by noteResources for this sync only. URL changes and reordering
+  // do not turn an existing page into a new message.
+  final pageNames = <String, List<String>>{};
+  static List<String> orderedPageNames(List<Map<String, dynamic>> rows) {
+    final previews = rows.where((r) => '${r['resourceType']}' == '2').toList()
+      ..sort(
+        (a, b) => (int.tryParse('${a['pageIndex']}') ?? 0).compareTo(
+          int.tryParse('${b['pageIndex']}') ?? 0,
+        ),
+      );
+    return [
+      for (final p in previews)
+        '${p['pageName'] ?? p['id'] ?? p['ossImageUrl']}',
+    ];
+  }
+
   final Future<Uint8List> Function(Message)? pageRenderer;
   final Future<Session> Function(String? rejectedToken)? authorize;
   final Future<void> Function()? onLoginRejected;
@@ -280,6 +296,7 @@ class SchoolApi {
         throw const ApiFailure('笔记资源身份不匹配');
       }
     }
+    pageNames[id] = orderedPageNames(resources);
     return resources;
   }
 

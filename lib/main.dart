@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_background_service/flutter_background_service.dart';
@@ -403,11 +404,20 @@ class ChatPage extends StatefulWidget {
 class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   final noteChanges = ValueNotifier<int>(0);
   bool syncAfterSave = false;
+  String? activeNote;
   bool choosingAttachment = false;
   Store? store;
   final composer = TextEditingController(),
       scroll = ScrollController(keepScrollOffset: false);
   Timer? timer;
+  Timer? bannerTimer;
+  OverlayEntry? banner;
+  void dismissBanner() {
+    bannerTimer?.cancel();
+    banner?.remove();
+    banner = null;
+  }
+
   StreamSubscription? backgroundEvents;
   List<Message> messages = [];
   String topicId = '';
@@ -449,7 +459,29 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     }
     background = await store!.setting('background') == '1';
     if (!active) return;
-    if (background) await FlutterBackgroundService().startService();
+    if (Platform.isAndroid &&
+        await store!.setting('notificationsRequested') == null) {
+      final allowed = await Alerts.permission();
+      await store!.set('notificationsRequested', '1');
+      if (allowed && await store!.setting('background') == null) {
+        background = true;
+        await store!.set('background', '1');
+      }
+    }
+    if (!active) return;
+    if (background) {
+      try {
+        await FlutterBackgroundService().startService();
+      } on PlatformException {
+        // A device may restrict foreground services. Keep in-app polling alive.
+        background = false;
+        if (mounted) {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(const SnackBar(content: Text('系统限制了后台接收，打开家书仍可同步')));
+        }
+      }
+    }
     if (!active) return;
     backgroundEvents = FlutterBackgroundService().on('updated').listen((
       event,
@@ -457,7 +489,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       if (event?['account'] != session.account || !mounted || !active) return;
       final count = (event?['incoming'] as int?) ?? 0;
       await refresh();
-      if (count > 0 && foreground) announce(count);
+      if (active && mounted && count > 0 && foreground) announce(count);
     });
     await sync();
     if (!active) return;
@@ -483,6 +515,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   void dispose() {
     active = false;
     timer?.cancel();
+    dismissBanner();
     backgroundEvents?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     composer.dispose();
@@ -537,13 +570,17 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         session,
         store!,
         isActive: () => active,
-      ).run();
+      ).run(priorityNote: activeNote);
       if (!active) return;
       await Alerts.authentication(session, store!, result);
       await refresh();
+      if (!mounted || !active) return;
       if (result.incoming > 0) {
-        await Alerts.incoming(result.incoming);
-        if (foreground) announce(result.incoming);
+        if (foreground) {
+          announce(result.incoming);
+        } else {
+          await Alerts.incoming(result.incoming);
+        }
       }
     } finally {
       if (mounted && active) {
@@ -680,31 +717,93 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     if (!mounted) return;
     setState(() => notified = true);
     HapticFeedback.mediumImpact();
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('收到 $count 条新消息或笔记更新'),
-        duration: const Duration(seconds: 6),
+    dismissBanner();
+    banner = OverlayEntry(
+      builder: (ctx) => Positioned(
+        left: 12,
+        right: 12,
+        top: MediaQuery.paddingOf(ctx).top + 8,
+        child: Material(
+          color: ink,
+          elevation: 8,
+          borderRadius: BorderRadius.circular(18),
+          child: ListTile(
+            leading: const Icon(
+              Icons.mark_email_unread_outlined,
+              color: Colors.white,
+            ),
+            title: Text(
+              '家书 · 收到 $count 条新消息',
+              style: const TextStyle(
+                color: Colors.white,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            trailing: IconButton(
+              onPressed: dismissBanner,
+              icon: const Icon(Icons.close, color: Colors.white),
+            ),
+            onTap: () {
+              dismissBanner();
+              showUnread();
+            },
+          ),
+        ),
       ),
     );
+    Overlay.of(context, rootOverlay: true).insert(banner!);
+    bannerTimer = Timer(const Duration(seconds: 5), dismissBanner);
   }
 
   Future<void> send() async {
     if (!canSend || composer.text.trim().isEmpty) return;
     final target = topicId, body = composer.text.trim();
     try {
-      await SyncEngine(session, store!).enqueue(body, topicId: target);
+      final id = await SyncEngine(
+        session,
+        store!,
+      ).enqueue(body, topicId: target);
       if (!mounted || !active) return;
       drafts.remove(target);
       if (topicId == target) composer.clear();
       await refresh();
-      if (topicId == target) scrollBottom();
-      await sync();
+      if (topicId == target) await enterNewNote(id);
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text(safeError(e))));
       }
+    }
+  }
+
+  Future<void> enterNewNote(String id) async {
+    scrollBottom();
+    if (syncing) {
+      syncAfterSave = true;
+      return;
+    }
+    await sync();
+    final m = await store!.get(id);
+    if (m != null &&
+        m.images.isNotEmpty &&
+        m.topicId == topicId &&
+        composer.text.isEmpty &&
+        mounted &&
+        active &&
+        ModalRoute.of(context)?.isCurrent == true) {
+      scrollBottom();
+      await readNote(m, m);
+    }
+  }
+
+  Future<void> queueReply(Message note, String text, Uint8List? png) async {
+    await SyncEngine(session, store!).reply(note, text, photo: png);
+    if (!mounted || !active) return;
+    if (syncing) {
+      syncAfterSave = true;
+    } else {
+      unawaited(sync());
     }
   }
 
@@ -729,19 +828,14 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         context,
       ).push<String>(MaterialPageRoute(builder: (_) => PhotoPreview(photo)));
       if (!mounted || !active || title == null) return;
-      await SyncEngine(
+      final id = await SyncEngine(
         session,
         store!,
       ).enqueue(title, topicId: target, photo: photo.png);
       if (!mounted || !active) return;
       await refresh();
       if (!mounted || !active) return;
-      if (topicId == target) scrollBottom();
-      if (syncing) {
-        syncAfterSave = true;
-      } else {
-        unawaited(sync());
-      }
+      if (topicId == target) await enterNewNote(id);
     } catch (e) {
       if (mounted && active) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -772,6 +866,11 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
   }
 
   Future<void> markMessageRead(Message message) async {
+    if (message.kind == 'note' &&
+        (await store!.get(message.id))?.contentVersion !=
+            message.contentVersion) {
+      return;
+    }
     await store!.markMessageRead(message.id);
     await refresh();
     if (mounted && active && unread == 0) {
@@ -799,14 +898,14 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
     final title = await showDialog<String>(
       context: context,
       builder: (context) => AlertDialog(
-        title: Text(parent.isEmpty ? '开启话题' : '开启分支话题'),
+        title: const Text('新建会话笔记'),
         content: TextField(
           autofocus: true,
           maxLength: 60,
           inputFormatters: [
             FilteringTextInputFormatter.deny(RegExp(r'[\r\n]')),
           ],
-          decoration: const InputDecoration(hintText: '话题标题，也可以是一句想说的话'),
+          decoration: const InputDecoration(hintText: '第一条消息也将作为笔记标题'),
           onChanged: (text) => value = text,
           onSubmitted: (text) => Navigator.pop(context, text),
         ),
@@ -827,11 +926,10 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       final id = await SyncEngine(
         session,
         store!,
-      ).enqueue(title.trim(), topicId: parent, topic: true);
+      ).enqueue(title.trim(), topicId: parent);
       await refresh();
       if (!mounted || !active) return;
-      openTopic(id);
-      await sync();
+      await enterNewNote(id);
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(
@@ -848,20 +946,21 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       child: ListView(
         shrinkWrap: true,
         children: [
-          const ListTile(
-            title: Text('未读家书'),
-            subtitle: Text('选择消息进入所在话题；已读只标记当前话题'),
-          ),
+          const ListTile(title: Text('未读家书'), subtitle: Text('选择会话查看最新页')),
           for (final m in messages.where((m) => m.unread && !m.deleted))
             ListTile(
               leading: Icon(
                 m.isTopic ? Icons.forum_outlined : Icons.mail_outline,
               ),
               title: Text(m.text, maxLines: 2, overflow: TextOverflow.ellipsis),
-              subtitle: Text(topics.folders[m.topicId]?.text ?? '家书 · 日常消息'),
+              subtitle: Text(topics.folders[m.topicId]?.text ?? '家书 · 会话笔记'),
               onTap: () {
                 Navigator.pop(context);
-                openTopic(m.isTopic ? m.remoteId : m.topicId);
+                if (m.kind == 'note' && m.images.isNotEmpty) {
+                  readNote(m, m);
+                } else {
+                  openTopic(m.isTopic ? m.remoteId : m.topicId);
+                }
               },
             ),
         ],
@@ -929,7 +1028,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 title: const Text('后台接收与新消息提醒'),
-                subtitle: const Text('每 3 分钟检查一次新消息'),
+                subtitle: const Text('每 3 分钟检查新页。请在手机通知设置中允许家书横幅。'),
                 value: background,
                 onChanged: (v) async {
                   await toggleBackground(v);
@@ -980,7 +1079,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              topicId.isEmpty ? '家书' : '话题对话',
+              topicId.isEmpty ? '家书' : '历史目录',
               style: const TextStyle(
                 fontWeight: FontWeight.w700,
                 letterSpacing: 3,
@@ -988,7 +1087,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
             ),
             Text(
               topicId.isEmpty
-                  ? '家书 / ${session.roleName} · 日常消息'
+                  ? '家书 / ${session.roleName} · 会话笔记'
                   : '家书 / ${session.roleName} / ${topics.path(topicId).length} 层话题',
               style: const TextStyle(fontSize: 12, color: muted),
             ),
@@ -1067,7 +1166,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                       children: [
                         Text(
                           topicId.isEmpty
-                              ? '话题与日常消息'
+                              ? '会话笔记'
                               : currentTopic?.text ?? '话题不可用',
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
@@ -1079,7 +1178,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                         ),
                         Text(
                           topicId.isEmpty
-                              ? '目录开启话题，笔记是独立发言'
+                              ? '点开笔记继续对话，每条回复新增一页'
                               : !canSend
                               ? '话题已删除、移出或发生冲突，暂不能发送'
                               : '${currentTopic?.role == 'dad'
@@ -1095,11 +1194,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                   const SizedBox(width: 8),
                   OutlinedButton.icon(
                     onPressed: canSend ? newTopic : null,
-                    icon: const Icon(
-                      Icons.create_new_folder_outlined,
-                      size: 18,
-                    ),
-                    label: Text(topicId.isEmpty ? '开启话题' : '开分支'),
+                    icon: const Icon(Icons.note_add_outlined, size: 18),
+                    label: const Text('新会话'),
                   ),
                 ],
               ),
@@ -1117,7 +1213,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                   onTap: showUnread,
                   trailing: TextButton(
                     onPressed: markRead,
-                    child: const Text('本话题已读'),
+                    child: const Text('本页全部已读'),
                   ),
                 ),
               ),
@@ -1144,7 +1240,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                         FilteringTextInputFormatter.deny(RegExp(r'[\r\n]')),
                       ],
                       decoration: const InputDecoration(
-                        hintText: '在当前话题发一条消息…',
+                        hintText: '写第一条消息，新建会话…',
                         counterText: '',
                       ),
                     ),
@@ -1164,7 +1260,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
             const Padding(
               padding: EdgeInsets.only(bottom: 9),
               child: Text(
-                '笔记是平级消息 · 每条最多 60 字 · 在线专栏待接通',
+                '每本笔记一个会话 · 在笔记中回复可追加新页',
                 style: TextStyle(fontSize: 10, color: muted),
               ),
             ),
@@ -1196,7 +1292,7 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
                   ),
                   const SizedBox(height: 12),
                   const Text(
-                    '直接发送消息，或开启一个新话题。\n孩子在同一个话题目录里新建笔记即可回复。',
+                    '发一条消息开始新会话。\n孩子在同一本笔记末尾添加新页即可回复。',
                     textAlign: TextAlign.center,
                     style: TextStyle(color: muted, height: 1.7),
                   ),
@@ -1320,21 +1416,29 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
       }
       current = await store!.get(note.id);
     }
-    if (!mounted || !active || current == null || current.images.isEmpty) {
+    if (!mounted || !active || current == null) {
       return;
     }
     final readable = current;
-    await Navigator.of(context).push<void>(
-      MaterialPageRoute(
-        builder: (_) => _NoteReader(
-          note: readable,
-          store: store!,
-          changes: noteChanges,
-          editPage: editPage,
-          onRead: message.unread ? () => markMessageRead(message) : null,
+    final previousNote = activeNote;
+    activeNote = readable.remoteId;
+    try {
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (_) => _NoteReader(
+            note: readable,
+            store: store!,
+            changes: noteChanges,
+            editPage: editPage,
+            reply: queueReply,
+            sync: sync,
+            onRead: (m) => markMessageRead(message.isUpdate ? message : m),
+          ),
         ),
-      ),
-    );
+      );
+    } finally {
+      activeNote = previousNote;
+    }
   }
 
   Future<void> editNote(Message note) async {
@@ -1412,6 +1516,8 @@ class _ChatPageState extends State<ChatPage> with WidgetsBindingObserver {
         ? '远端消息已改动 · 已停止重发'
         : m.contentVersion.isEmpty && m.remoteId.isNotEmpty
         ? '页面同步中'
+        : m.kind == 'note'
+        ? '${m.images.length} 页 · 点开回复'
         : '服务器已保存';
     return Align(
       alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
@@ -1535,13 +1641,17 @@ class _NoteReader extends StatefulWidget {
   final Store store;
   final ValueNotifier<int> changes;
   final Future<Message?> Function(Message note, int index) editPage;
-  final VoidCallback? onRead;
+  final ValueChanged<Message> onRead;
+  final Future<void> Function(Message, String, Uint8List?) reply;
+  final Future<void> Function() sync;
   const _NoteReader({
     required this.note,
     required this.store,
     required this.changes,
     required this.editPage,
-    this.onRead,
+    required this.onRead,
+    required this.reply,
+    required this.sync,
   });
 
   @override
@@ -1550,10 +1660,47 @@ class _NoteReader extends StatefulWidget {
 
 class _NoteReaderState extends State<_NoteReader> {
   late Message note = widget.note;
-  int index = 0;
+  late int index = note.images.isEmpty ? 0 : note.images.length - 1;
+  final input = TextEditingController();
+  List<Message> pending = [];
+  bool submitting = false;
+  String? displayedVersion;
+
+  Future<void> respond({bool photo = false}) async {
+    if (submitting || (!photo && input.text.trim().isEmpty)) return;
+    setState(() => submitting = true);
+    try {
+      Uint8List? png;
+      if (photo) {
+        final attachment = await PickedAttachment.pick();
+        if (!mounted || attachment == null) return;
+        if (attachment is! PickedPhoto) {
+          throw const FormatException('回复请选图片，PDF 请从首页打开');
+        }
+        final ok = await Navigator.of(context).push<String>(
+          MaterialPageRoute(builder: (_) => PhotoPreview(attachment)),
+        );
+        if (!mounted || ok == null) return;
+        png = attachment.png;
+      }
+      await widget.reply(note, input.text.trim(), png);
+      if (!mounted) return;
+      if (!photo) input.clear();
+      FocusScope.of(context).unfocus();
+      await reload();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(safeError(e))));
+      }
+    } finally {
+      if (mounted) setState(() => submitting = false);
+    }
+  }
 
   LocalPage? local;
-  bool loading = true, displayed = false;
+  bool loading = true;
   int generation = 0;
 
   @override
@@ -1565,6 +1712,7 @@ class _NoteReaderState extends State<_NoteReader> {
 
   @override
   void dispose() {
+    input.dispose();
     widget.changes.removeListener(reload);
     super.dispose();
   }
@@ -1572,11 +1720,21 @@ class _NoteReaderState extends State<_NoteReader> {
   Future<void> reload() async {
     final request = ++generation;
     final current = await widget.store.get(note.id) ?? note;
-    if (!mounted || request != generation || current.images.isEmpty) return;
-    final page = index.clamp(0, current.images.length - 1);
-    final draft = await widget.store.localPage(current, page);
+    if (!mounted || request != generation) return;
+    final replies = await widget.store.replies(note.remoteId);
+    final follow =
+        index >= note.images.length - 1 || pending.length > replies.length;
+    final page = current.images.isEmpty
+        ? 0
+        : follow && current.images.length > note.images.length
+        ? current.images.length - 1
+        : index.clamp(0, current.images.length - 1);
+    final draft = current.images.isEmpty
+        ? null
+        : await widget.store.localPage(current, page);
     if (!mounted || request != generation) return;
     setState(() {
+      pending = replies;
       note = current;
       index = page;
       local = draft;
@@ -1625,6 +1783,11 @@ class _NoteReaderState extends State<_NoteReader> {
                     ),
                   ),
                 ),
+                IconButton(
+                  tooltip: '同步新页',
+                  onPressed: widget.sync,
+                  icon: const Icon(Icons.sync),
+                ),
                 if (note.canEdit)
                   TextButton(
                     onPressed: loading ? null : edit,
@@ -1637,6 +1800,10 @@ class _NoteReaderState extends State<_NoteReader> {
             child: Center(
               child: loading
                   ? const CircularProgressIndicator()
+                  : note.images.isEmpty
+                  ? Text(
+                      note.status == 'conflict' ? '会话创建失败，请返回核对' : '正在同步第一页…',
+                    )
                   : InteractiveViewer(
                       key: ValueKey((
                         index,
@@ -1649,10 +1816,17 @@ class _NoteReaderState extends State<_NoteReader> {
                             ? NetworkImage(note.images[index])
                             : MemoryImage(local!.bytes),
                         frameBuilder: (context, child, frame, _) {
-                          if (frame != null && !displayed) {
-                            displayed = true;
+                          if (frame != null &&
+                              index == note.images.length - 1 &&
+                              displayedVersion != note.contentVersion) {
+                            final shown = note;
+                            displayedVersion = shown.contentVersion;
                             WidgetsBinding.instance.addPostFrameCallback((_) {
-                              if (mounted) widget.onRead?.call();
+                              if (mounted &&
+                                  ModalRoute.of(context)?.isCurrent == true &&
+                                  note.contentVersion == shown.contentVersion) {
+                                widget.onRead(shown);
+                              }
                             });
                           }
                           return child;
@@ -1689,7 +1863,51 @@ class _NoteReaderState extends State<_NoteReader> {
                       : () => goTo(index + 1),
                   icon: const Icon(Icons.chevron_right),
                 ),
+                if (note.unread && index < note.images.length - 1)
+                  TextButton(
+                    onPressed: () => goTo(note.images.length - 1),
+                    child: const Text('新消息 ↓'),
+                  ),
               ],
+            ),
+          if (pending.isNotEmpty)
+            Text(
+              '${pending.length} 条待同步 · ${pending.first.text}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          if (note.canEdit)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(8, 0, 12, 8),
+              child: Row(
+                children: [
+                  IconButton(
+                    tooltip: '回复图片',
+                    onPressed: submitting ? null : () => respond(photo: true),
+                    icon: const Icon(Icons.image_outlined),
+                  ),
+                  Expanded(
+                    child: TextField(
+                      controller: input,
+                      enabled: !submitting,
+                      maxLength: 60,
+                      inputFormatters: [
+                        FilteringTextInputFormatter.deny(RegExp(r'[\r\n]')),
+                      ],
+                      onSubmitted: (_) => respond(),
+                      decoration: const InputDecoration(
+                        hintText: '回复到本笔记的新一页…',
+                        counterText: '',
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    onPressed: submitting ? null : () => respond(),
+                    child: const Text('发送'),
+                  ),
+                ],
+              ),
             ),
         ],
       ),

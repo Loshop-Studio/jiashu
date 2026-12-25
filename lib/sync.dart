@@ -7,6 +7,7 @@ import 'data.dart';
 import 'protocol.dart';
 import 'native_note.dart';
 import 'note_edit.dart';
+import 'note_reply.dart';
 import 'auth.dart';
 import 'topics.dart';
 import 'role_folder.dart';
@@ -54,6 +55,31 @@ class SyncEngine {
     return id;
   }
 
+  Future<String> reply(Message note, String text, {Uint8List? photo}) async {
+    if (!note.canEdit || note.remoteId.isEmpty) {
+      throw const ApiFailure('请先同步会话');
+    }
+    final id = newId();
+    if (photo != null) text = photoTitle;
+    letterTitle(session.role, text);
+    final outgoing = Message(
+      id: id,
+      role: session.role,
+      text: text,
+      time: DateTime.now().millisecondsSinceEpoch,
+      kind: 'reply',
+      topicId: note.remoteId,
+      source: photo == null ? '云笔记' : '图片',
+      status: 'queued',
+    );
+    if (photo == null) {
+      await store.put(outgoing);
+    } else {
+      await store.putImage(outgoing, photo);
+    }
+    return id;
+  }
+
   Future<({List<String> images, String digest})> _readContent(
     SchoolApi api,
     String fileId,
@@ -94,7 +120,10 @@ class SyncEngine {
       ? m.id
       : NativeNote.fileId(m.id);
 
-  Future<SyncResult> run({bool checkColumns = false}) async {
+  Future<SyncResult> run({
+    bool checkColumns = false,
+    String? priorityNote,
+  }) async {
     final lease = newId();
     if (!await store.lock(lease)) return const SyncResult(0, '另一个同步任务正在运行');
     Future<void> checkpoint() async {
@@ -156,11 +185,11 @@ class SyncEngine {
       }
       final baseline = await store.setting('treeBaseline') != '1';
       final previous = await store.messages();
-      // Defer routine checks of unchanged notes while a new photo is waiting.
+      // Defer routine checks of unchanged notes while a photo or reply is waiting.
       // Changed notes and outstanding upload confirmations are still checked.
       if (previous.any(
         (m) =>
-            m.source == '图片' &&
+            (m.isReply || m.source == '图片') &&
             m.status == 'queued' &&
             !Store.isHidden(m, hidden) &&
             !tree.nodes.containsKey(m.remoteId),
@@ -240,7 +269,8 @@ class SyncEngine {
             (needsPublication ||
                 (old?.source == '图片' && old?.status != 'synced') ||
                 changed ||
-                (now - checked >= 60000 && periodicBudget > 0))) {
+                fileId == priorityNote ||
+                periodicBudget > 0)) {
           if (!changed) periodicBudget--;
           try {
             final result = await _readContent(api, fileId, old);
@@ -266,6 +296,7 @@ class SyncEngine {
         final pending =
             publicationFailed ||
             (resourceFailed && old != null && old.status != 'synced');
+        var newPages = 0;
         if (await store.ingest(
           Message(
             id: id,
@@ -296,9 +327,11 @@ class SyncEngine {
             status: pending ? 'uncertain' : 'synced',
           ),
           baseline: baseline,
+          pageNames: resourceFailed ? null : api.pageNames[fileId],
+          onPages: (n) => newPages = n,
           readerRole: session.role,
         )) {
-          incoming++;
+          incoming += newPages > 0 ? newPages : 1;
         }
       }
       await store.markUnavailable(tree.nodes.keys.toSet());
@@ -306,7 +339,10 @@ class SyncEngine {
       await store.set('baseline', '1');
       final topics = TopicView(await store.visibleMessages());
       final pending = topics.messages
-          .where((m) => m.status == 'queued' || m.status == 'uncertain')
+          .where(
+            (m) =>
+                !m.isReply && (m.status == 'queued' || m.status == 'uncertain'),
+          )
           .toList();
       while (pending.isNotEmpty) {
         var progressed = false;
@@ -454,6 +490,7 @@ class SyncEngine {
               ),
             ),
             baseline: true,
+            pageNames: api.pageNames[fileId],
             readerRole: session.role,
           );
           pending.remove(m);
@@ -509,10 +546,48 @@ class SyncEngine {
           );
         }
       }
+      final outstanding = (await store.queuedPages())
+          .map((e) => e['remoteId'])
+          .toSet();
+      final notesById = {
+        for (final m in await store.visibleMessages())
+          if (m.kind == 'note') m.remoteId: m,
+      };
+      for (final m in topics.messages.where(
+        (m) => m.isReply && (m.status == 'queued' || m.status == 'uncertain'),
+      )) {
+        final note = notesById[m.topicId];
+        if (note == null || note.deleted || m.role != session.role) {
+          await store.put(m.withStatus('conflict'));
+          continue;
+        }
+        if (!note.canEdit ||
+            blockedNotes.contains(m.topicId) ||
+            outstanding.contains(m.topicId) ||
+            await store.setting('edit-index:${m.topicId}') != null) {
+          continue;
+        }
+        await checkpoint();
+        try {
+          incoming += await appendReply(
+            api,
+            store,
+            folder,
+            (await store.get(note.id))!,
+            m,
+            checkpoint,
+          );
+        } on LoginRequired {
+          rethrow;
+        } catch (_) {
+          blockedNotes.add(m.topicId);
+          warnings++;
+        }
+      }
       await store.set('lastSync', DateTime.now().toIso8601String());
       await store.set(
         'notesStatus',
-        warnings == 0 ? '云笔记已同步 · 话题对话' : '话题已同步 · $warnings 项页面待同步或目录不可用',
+        warnings == 0 ? '云笔记已同步 · 每页一条消息' : '会话已同步 · $warnings 项待核对',
       );
       await store.set('failures', '0');
       await store.set('nextSync', '0');

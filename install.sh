@@ -6,8 +6,8 @@ umask 022
 
 readonly base=/opt/jiashu-mobile units=/etc/systemd/system
 readonly web=jiashu-mobile.service proxy=jiashu-https.service
-readonly release=v0.3.16 archive=jiashu-mobile-0.1.1.zip
-readonly digest=50350012f873a7b6ba4f2616d165f8d58f95f92189eca8b0478a514bc4d4533d
+readonly release=v0.3.17 archive=jiashu-mobile-0.1.2.zip
+readonly digest=093b92ccebf377559c71bc5dc32da93c89a003da11081fc1f24c5b93424a649e
 port=8000 domain='' check=0 tmp='' created=0
 installed=()
 
